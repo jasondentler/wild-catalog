@@ -31,6 +31,7 @@ from wild_catalog.identify_pipeline.batch_models import (
 )
 from wild_catalog.identify_pipeline.identify_pipeline import IdentifyPipeline
 from wild_catalog.identify_pipeline.prediction import Prediction
+from wild_catalog.identify_pipeline.review_images import ReviewImageSink
 
 logger = logging.getLogger(__name__)
 AssetReader = Callable[[AssetRequest], bytes | None]
@@ -79,8 +80,10 @@ class BurstWindow:
         tracking: TrackingPolicy | None = None,
         evidence: EvidencePolicy | None = None,
         max_consecutive_preview_fallbacks: int = 2,
+        review_sink: ReviewImageSink | None = None,
     ) -> None:
         self.frames = tuple(frames)
+        self._review_sink = review_sink
         self._grouping = grouping or GroupingPolicy()
         self._keyframes = keyframes or KeyframePolicy()
         self._verification = verification or VerificationPolicy()
@@ -285,8 +288,8 @@ class BurstWindow:
             reason=item.reason,
         )
 
-    @staticmethod
     def _result(
+        self,
         frame: FrameSpec,
         representation: ImageRepresentation,
         objects: tuple[BatchObject, ...],
@@ -296,7 +299,7 @@ class BurstWindow:
         status = "no_detection"
         if objects:
             status = "uncertain" if any(obj.review_required for obj in objects) else "identified"
-        return BatchFrameResult(
+        result = BatchFrameResult(
             frame_id=frame.frame_id,
             status=status,
             coordinate_space=representation.coordinate_space,
@@ -305,6 +308,9 @@ class BurstWindow:
             objects=objects,
             fallback_reason=fallback,
         )
+        if self._review_sink is not None:
+            self._review_sink(result, representation.image)
+        return result
 
     def _flag_conflicts(self, objects: tuple[BatchObject, ...]) -> None:
         conflicts = {

@@ -95,6 +95,7 @@ class FrameSpec(BatchModel):
 
 class BatchManifest(BatchModel):
     schema_version: Literal[1] = 1
+    include_review_images: bool = False
     execution_mode: Literal["independent", "burst"] = "independent"
     frames: tuple[FrameSpec, ...] = Field(min_length=1, max_length=MAX_BATCH_FRAMES)
 

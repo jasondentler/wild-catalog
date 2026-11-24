@@ -6,6 +6,7 @@ Single-worker in-process state is intentional; durable jobs are WC-F042.
 
 import asyncio
 import hashlib
+import logging
 import secrets
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -14,6 +15,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
 
+from PIL import Image
+
 from wild_catalog.burst.pipeline import BurstMetrics, BurstWindow
 from wild_catalog.conversion.representations import RepresentationProvider
 from wild_catalog.core.errors import BadRequestError, PayloadTooLargeError, WildCatalogError
@@ -21,6 +24,7 @@ from wild_catalog.identify_pipeline.batch_models import (
     AssetRequest,
     BatchFrameResult,
     BatchManifest,
+    BatchObject,
     BatchOperationCounts,
     BatchProgress,
     FrameSpec,
@@ -28,11 +32,20 @@ from wild_catalog.identify_pipeline.batch_models import (
 )
 from wild_catalog.identify_pipeline.batch_pipeline import IndependentBatchPipeline
 from wild_catalog.identify_pipeline.identify_pipeline import IdentifyPipeline
+from wild_catalog.identify_pipeline.review_images import encode_review_crop
+
+logger = logging.getLogger(__name__)
 
 
 class BatchNotFoundError(WildCatalogError):
     code = "batch_not_found"
     message = "Batch not found or expired."
+    status_code = 404
+
+
+class ReviewImageUnavailableError(WildCatalogError):
+    code = "review_image_unavailable"
+    message = "Review image unavailable."
     status_code = 404
 
 
@@ -56,6 +69,8 @@ class BatchLimits:
     max_total_bytes: int = 32_000_000_000
     idle_seconds: float = 900
     upload_timeout_seconds: float = 120
+    max_review_bytes: int = 64 * 1024 * 1024
+    max_review_images: int = 2048
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +96,8 @@ class BatchSession:
     received_bytes: int = 0
     burst: BurstWindow | None = None
     burst_totals: BurstMetrics = field(default_factory=BurstMetrics)
+    review_images: dict[tuple[str, int], bytes] = field(default_factory=dict)
+    review_bytes: int = 0
 
     def window(self) -> tuple[FrameSpec, ...]:
         start = len(self.results)
@@ -106,7 +123,49 @@ class BatchSession:
 
     def _ensure_burst(self) -> None:
         if self.burst is None and self.window():
-            self.burst = BurstWindow(self.window())
+            self.burst = BurstWindow(
+                self.window(),
+                review_sink=(
+                    self.retain_review_images if self.manifest.include_review_images else None
+                ),
+            )
+
+    def retain_review_images(self, result: BatchFrameResult, image: Image.Image) -> None:
+        if not self.manifest.include_review_images:
+            return
+        for index, obj in enumerate(result.objects, start=1):
+            if (
+                len(self.review_images) >= self.limits.max_review_images
+                or self.review_bytes >= self.limits.max_review_bytes
+            ):
+                break
+            key = (result.frame_id, index)
+            if key in self.review_images:
+                continue
+            try:
+                data = encode_review_crop(image, obj.bounding_box)
+                if (
+                    data is not None
+                    and self.review_bytes + len(data) <= self.limits.max_review_bytes
+                ):
+                    self.review_images[key] = data
+                    self.review_bytes += len(data)
+            except Exception as exc:
+                # Optional review evidence must not change the inference result.
+                logger.info("Review crop unavailable: %s", type(exc).__name__)
+
+    def review_image(
+        self, frame_id: str, object_index: int,
+    ) -> tuple[bytes, BatchFrameResult, BatchObject]:
+        if len(self.results) != len(self.manifest.frames):
+            raise BatchConflictError("Review requires finalized batch results.")
+        data = self.review_images.get((frame_id, object_index))
+        if data is None:
+            raise ReviewImageUnavailableError()
+        result = next((item for item in self.results if item.frame_id == frame_id), None)
+        if result is None or not 1 <= object_index <= len(result.objects):
+            raise ReviewImageUnavailableError()
+        return data, result, result.objects[object_index - 1]
 
     @staticmethod
     def _sum_metrics(first: BurstMetrics, second: BurstMetrics) -> BurstMetrics:
@@ -274,6 +333,8 @@ class BatchSession:
         return self.progress()
 
     def close(self) -> None:
+        self.review_images.clear()
+        self.review_bytes = 0
         self.directory.cleanup()
 
 
@@ -289,6 +350,7 @@ class BatchStore:
             or not 1 <= self.limits.burst_window <= 64
             or self.limits.max_total_bytes < 1 or self.limits.idle_seconds <= 0
             or self.limits.upload_timeout_seconds <= 0
+            or self.limits.max_review_bytes < 1 or self.limits.max_review_images < 1
         ):
             raise ValueError("Batch limits must be positive.")
         self._clock = clock

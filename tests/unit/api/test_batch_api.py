@@ -360,3 +360,82 @@ def test_burst_token_and_delete_cleanup(burst_client):
     assert list(directory.iterdir())
     assert client.delete(base, headers=headers).status_code == 204
     assert not directory.exists()
+
+
+def test_opt_in_review_image_uses_finalized_pixels(batch_client):
+    client, pipeline, store = batch_client
+    output = BytesIO()
+    with Image.new("RGB", (30, 20), "blue") as image:
+        ImageDraw.Draw(image).rectangle((0, 0, 9, 9), fill="red")
+        image.save(output, format="JPEG", quality=100, subsampling=0)
+    data = output.getvalue()
+    base, headers, _ = create(client, [frame("a", data)], include_review_images=True)
+    url = base + "/frames/a/objects/1/review-image"
+    assert client.get(url, headers=headers).status_code == 409
+    assert put(client, base, headers, "a", data).status_code == 200
+    assert advance(client, base, headers)["status"] == "completed"
+    response = client.get(url, headers=headers)
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/jpeg"
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["x-frame-id"] == "a"
+    assert response.headers["x-object-index"] == "1"
+    assert response.headers["x-coordinate-space"] == "original:full_quality"
+    assert response.headers["x-bounding-box"] == "[0, 0, 10, 10]"
+    with Image.open(BytesIO(response.content)) as crop:
+        assert crop.size == (10, 10)
+        red, green, blue = crop.getpixel((5, 5))
+        assert red > 220 and green < 30 and blue < 30
+        assert not crop.getexif()
+    assert len(pipeline.calls) == 1
+    assert client.get(url, headers={"X-Batch-Token": "wrong"}).status_code == 404
+    assert client.get(base + "/frames/a/objects/2/review-image", headers=headers).status_code == 404
+    session = next(iter(store._sessions.values()))
+    assert session.review_bytes == len(response.content)
+    assert client.delete(base, headers=headers).status_code == 204
+    assert not session.review_images
+    assert session.review_bytes == 0
+    assert client.get(url, headers=headers).status_code == 404
+
+
+def test_review_images_default_off_and_bounded(batch_client):
+    client, _, store = batch_client
+    data = jpeg()
+    base, headers, _ = create(client, [frame("a", data)])
+    assert put(client, base, headers, "a", data).status_code == 200
+    advance(client, base, headers)
+    assert client.get(base + "/frames/a/objects/1/review-image", headers=headers).status_code == 404
+    assert not next(iter(store._sessions.values())).review_images
+    assert client.delete(base, headers=headers).status_code == 204
+
+    store.limits = BatchLimits(window=2, max_review_bytes=1)
+    base, headers, _ = create(client, [frame("a", data)], include_review_images=True)
+    assert put(client, base, headers, "a", data).status_code == 200
+    result = advance(client, base, headers)["results"][0]
+    assert result["status"] == "identified"
+    assert client.get(base + "/frames/a/objects/1/review-image", headers=headers).status_code == 404
+    assert not next(iter(store._sessions.values())).review_images
+
+
+def test_burst_review_crops_survive_window_cleanup_without_reanalysis(burst_client):
+    client, pipeline, store = burst_client
+    data = burst_jpeg()
+    base, headers, _ = create(
+        client, [burst_frame(i) for i in range(4)],
+        execution_mode="burst", include_review_images=True,
+    )
+    for index in range(4):
+        assert put(client, base, headers, f"f{index}", data, "preview").status_code == 200
+    final = advance(client, base, headers)
+    assert final["status"] == "completed"
+    assert final["operation_counts"]["reused_classifier_inputs"] == 3
+    session = next(iter(store._sessions.values()))
+    assert not list(Path(session.directory.name).iterdir())
+    for index in range(4):
+        response = client.get(base + f"/frames/f{index}/objects/1/review-image", headers=headers)
+        assert response.status_code == 200
+        assert response.headers["x-bounding-box"] == "[100, 100, 240, 240]"
+        with Image.open(BytesIO(response.content)) as crop:
+            assert crop.size == (140, 140)
+    assert pipeline.detector_inputs == 4
+    assert pipeline.classifier_inputs == 1

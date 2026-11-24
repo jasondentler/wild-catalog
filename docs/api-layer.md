@@ -597,6 +597,21 @@ is_present (the existing classifier's geographic presence flag, not proof
 of current-frame species presence).
 The result is uncertain if detected objects lack a verified top hypothesis.
 
+For interactive clients, the manifest may set `include_review_images: true`
+(default false). Once the entire batch is finalized, an authenticated
+`GET /v1/batches/{batch_id}/frames/{frame_id}/objects/{object_index}/review-image`
+returns a JPEG crop of the detected bounding box in the exact analyzed
+representation. Object indices are one-based. The response includes
+`X-Frame-ID`, `X-Object-Index`, `X-Coordinate-Space`, and
+`X-Bounding-Box` (JSON array) headers and `Cache-Control: no-store`.
+No original metadata is embedded in the JPEG. Crops are capped at 1024 pixels
+per side and 512 KiB each, with a 64 MiB / 2048-image limit per session.
+Unavailable or budget-exhausted images return 404; an unfinished batch returns
+409. Review image requests do not run detection or classification again.
+The images are released on session deletion or expiration. A client must keep
+the token-authenticated session alive until review completes.
+
+
 Example manifest:
 
 ```json

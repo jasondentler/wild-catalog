@@ -1,5 +1,6 @@
 """Remote manifest/upload API; independent mode is the reference implementation."""
 
+import json
 from functools import lru_cache
 from typing import Annotated
 
@@ -77,7 +78,34 @@ async def advance_batch(
         provider = RepresentationProvider(settings)
         if batch.manifest.execution_mode == "burst":
             return batch.advance_burst(pipeline, provider)
-        return batch.advance(IndependentBatchPipeline(pipeline, provider))
+        return batch.advance(IndependentBatchPipeline(
+            pipeline, provider,
+            review_sink=(
+                batch.retain_review_images if batch.manifest.include_review_images else None
+            ),
+        ))
+
+
+@router.get(
+    "/{batch_id}/frames/{frame_id}/objects/{object_index}/review-image",
+    response_class=Response,
+    responses={200: {"content": {"image/jpeg": {}}}},
+)
+async def get_review_image(
+    batch_id: str, frame_id: str, object_index: int, token: BatchToken, store: Store,
+) -> Response:
+    async with store.lease(batch_id, token) as batch:
+        data, result, obj = batch.review_image(frame_id, object_index)
+        return Response(
+            content=data, media_type="image/jpeg",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Frame-ID": result.frame_id,
+                "X-Object-Index": str(object_index),
+                "X-Coordinate-Space": result.coordinate_space or "",
+                "X-Bounding-Box": json.dumps(obj.bounding_box),
+            },
+        )
 
 
 @router.delete("/{batch_id}", status_code=204)

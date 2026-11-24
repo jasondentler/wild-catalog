@@ -14,6 +14,7 @@ from wild_catalog.identify_pipeline.batch_models import (
     TaxonHypothesis,
 )
 from wild_catalog.identify_pipeline.identify_pipeline import IdentifyPipeline
+from wild_catalog.identify_pipeline.review_images import ReviewImageSink
 
 logger = logging.getLogger(__name__)
 
@@ -21,9 +22,11 @@ logger = logging.getLogger(__name__)
 class IndependentBatchPipeline:
     def __init__(
         self, pipeline: IdentifyPipeline, provider: RepresentationProvider,
+        review_sink: ReviewImageSink | None = None,
     ) -> None:
         self._pipeline = pipeline
         self._provider = provider
+        self._review_sink = review_sink
 
     def process_frame(self, frame: FrameSpec, content: bytes) -> BatchFrameResult:
         spec = frame.full_spec()
@@ -78,7 +81,7 @@ class IndependentBatchPipeline:
                     )
                     else "uncertain"
                 )
-            return BatchFrameResult(
+            result = BatchFrameResult(
                 frame_id=frame.frame_id,
                 status=status,
                 coordinate_space=representation.coordinate_space,
@@ -86,6 +89,9 @@ class IndependentBatchPipeline:
                 height=height,
                 objects=results,
             )
+            if self._review_sink is not None:
+                self._review_sink(result, representation.image)
+            return result
         except WildCatalogError as exc:
             return self.failed(frame, exc.code)
         except PreviewUnavailableError:
