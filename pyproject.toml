@@ -23,7 +23,8 @@ dependencies = [
     "PytorchWildlife==1.3.0",
     "pydantic>=2.8,<2.13",
     "python-multipart>=0.0.9,<1.0",
-    "rawpy>=0.21,<1.0",
+    # Pin the LibRaw snapshot that supports Sony A7R VI; PyPI wheels lack support.
+    "rawpy @ git+https://github.com/jasondentler/rawpy.git@83ea5b059c6b6955cb861798e8f1530d3281ddf2",
     "requests-cache>=1.2,<2.0",
     "shapely>=2.0,<3.0",
     "uvicorn[standard]>=0.30,<1.0",
