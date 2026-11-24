@@ -61,19 +61,9 @@ class IndependentBatchPipeline:
                         obj.bounding_box.xmin, obj.bounding_box.ymin,
                         obj.bounding_box.xmax, obj.bounding_box.ymax,
                     ),
-                    predictions=tuple(
-                        TaxonHypothesis(
-                            confidence=p.confidence,
-                            taxonomy=p.taxonomy,
-                            common_names=p.taxonomy_common_names,
-                            canonical_namespace=(
-                                p.canonical_taxon.namespace if p.canonical_taxon else None
-                            ),
-                            canonical_taxon_id=(
-                                p.canonical_taxon.accepted_id if p.canonical_taxon else None
-                            ),
-                        )
-                        for p in obj.predictions
+                    predictions=tuple(TaxonHypothesis.from_prediction(p) for p in obj.predictions),
+                    review_required=(
+                        not obj.predictions or obj.predictions[0].canonical_taxon is None
                     ),
                 )
                 for obj in objects

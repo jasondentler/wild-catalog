@@ -9,6 +9,8 @@ from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from wild_catalog.identify_pipeline.prediction import Prediction
+
 MAX_BATCH_FRAMES = 256
 Identifier = Annotated[
     str, Field(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$"),
@@ -115,6 +117,21 @@ class TaxonHypothesis(BatchModel):
     common_names: tuple[str, ...]
     canonical_namespace: str | None = None
     canonical_taxon_id: int | None = None
+    taxonomy_rank_names: tuple[str, ...] = ()
+    is_present: bool = False
+
+    @classmethod
+    def from_prediction(cls, prediction: Prediction) -> Self:
+        taxon = prediction.canonical_taxon
+        return cls(
+            confidence=prediction.confidence,
+            taxonomy=prediction.taxonomy,
+            common_names=prediction.taxonomy_common_names,
+            canonical_namespace=taxon.namespace if taxon else None,
+            canonical_taxon_id=taxon.accepted_id if taxon else None,
+            taxonomy_rank_names=prediction.taxonomy_rank_names,
+            is_present=prediction.is_present,
+        )
 
 
 class BatchObject(BatchModel):

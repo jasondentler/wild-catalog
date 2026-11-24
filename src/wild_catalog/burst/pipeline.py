@@ -276,16 +276,7 @@ class BurstWindow:
         return BatchObject(
             bounding_box=(box.xmin, box.ymin, box.xmax, box.ymax),
             geometry_clipped=geometry_clipped,
-            predictions=tuple(
-                TaxonHypothesis(
-                    confidence=p.confidence,
-                    taxonomy=p.taxonomy,
-                    common_names=p.taxonomy_common_names,
-                    canonical_namespace=p.canonical_taxon.namespace if p.canonical_taxon else None,
-                    canonical_taxon_id=p.canonical_taxon.accepted_id if p.canonical_taxon else None,
-                )
-                for p in item.predictions
-            ),
+            predictions=tuple(TaxonHypothesis.from_prediction(p) for p in item.predictions),
             track_id=track_id,
             identification_provenance=item.provenance,
             evidence_frame_ids=item.evidence_frame_ids,

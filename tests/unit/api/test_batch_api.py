@@ -44,7 +44,13 @@ class FakePipeline:
         box = BoundingBox(0, 0, 10, 10)
         return (IdentifiedObject(
             box, box,
-            (Prediction(confidence=0.9, canonical_taxon=CanonicalTaxon("inaturalist", 42)),),
+            (Prediction(
+                confidence=0.9, canonical_taxon=CanonicalTaxon("inaturalist", 42),
+                taxonomy=("Animalia", "Corvus", "Corvus corax"),
+                taxonomy_rank_names=("kingdom", "genus", "species"),
+                taxonomy_common_names=("Animals", "Ravens", "Common Raven"),
+                is_present=True,
+            ),),
         ),)
 
 
@@ -106,7 +112,11 @@ def test_remote_window_order_and_idempotent_advance(batch_client):
     assert [r["frame_id"] for r in first["requested"]] == ["c"]
     assert pipeline.calls[0] == ((30, 20), GpsCoordinates(12, 34), "fr-FR")
     assert first["results"][0]["coordinate_space"] == "original:full_quality"
-    assert first["results"][0]["objects"][0]["predictions"][0]["canonical_taxon_id"] == 42
+    prediction = first["results"][0]["objects"][0]["predictions"][0]
+    assert prediction["canonical_taxon_id"] == 42
+    assert prediction["taxonomy_rank_names"] == ["kingdom", "genus", "species"]
+    assert prediction["common_names"] == ["Animals", "Ravens", "Common Raven"]
+    assert prediction["is_present"] is True
     assert advance(client, base, headers) == first
     assert put(client, base, headers, "a", data).status_code == 200
     assert len(pipeline.calls) == 2
@@ -205,7 +215,13 @@ class FakeBurstPipeline:
         return IdentifiedObject(
             detection.box, detection.box,
             (
-                Prediction(confidence=0.95, canonical_taxon=CanonicalTaxon("inaturalist", 42)),
+                Prediction(
+                    confidence=0.95, canonical_taxon=CanonicalTaxon("inaturalist", 42),
+                    taxonomy=("Animalia", "Corvus", "Corvus corax"),
+                    taxonomy_rank_names=("kingdom", "genus", "species"),
+                    taxonomy_common_names=("Animals", "Ravens", "Common Raven"),
+                    is_present=True,
+                ),
                 Prediction(confidence=0.05, canonical_taxon=CanonicalTaxon("inaturalist", 43)),
             ),
         )
@@ -263,6 +279,9 @@ def test_burst_remote_preview_only_multiple_windows(burst_client):
     objects = [item["objects"][0] for item in final["results"]]
     assert objects[0]["track_id"] != objects[4]["track_id"]
     assert objects[3]["evidence_frame_ids"] == ["f0"]
+    assert objects[3]["predictions"] == objects[0]["predictions"]
+    assert objects[3]["predictions"][0]["taxonomy_rank_names"] == ["kingdom", "genus", "species"]
+    assert objects[3]["predictions"][0]["is_present"] is True
     assert objects[7]["evidence_frame_ids"] == ["f4"]
     assert advance(client, base, headers) == final
 

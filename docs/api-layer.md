@@ -592,6 +592,9 @@ asset retries are idempotent, conflicting retries are rejected. Coordinate
 space and normalized dimensions identify the actual image analyzed, not an
 assumed original RAW or edited crop coordinate system. Taxonomy hypotheses
 include a canonical namespace and taxon ID when verified, or null when unresolved.
+Each hypothesis includes taxonomy, taxonomy_rank_names, common_names and
+is_present (the existing classifier's geographic presence flag, not proof
+of current-frame species presence).
 The result is uncertain if detected objects lack a verified top hypothesis.
 
 Example manifest:
