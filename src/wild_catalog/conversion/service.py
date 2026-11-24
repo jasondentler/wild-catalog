@@ -55,6 +55,9 @@ class ImageConversionService:
             if captured_at_override is not None
             else metadata.captured_at,
             detected_format=detected_format.value,
+            # Override timestamps do not convey their original precision. Do
+            # not attach the source EXIF precision to an overridden timestamp.
+            capture_time=metadata.capture_time if captured_at_override is None else None,
         )
 
     def _read_upload_bytes(self, image_file: BinaryIO) -> bytes:

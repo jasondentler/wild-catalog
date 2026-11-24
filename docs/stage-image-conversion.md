@@ -110,3 +110,27 @@ They should decode bytes into images.
 They should not know about request context, upload size limits, or pipeline-specific policy.
 
 Those checks belong to `ImageConversionService`, which owns the conversion policy for the identify pipeline.
+
+## RAW-first representations
+
+The metadata layer additionally exposes capture_time, including recorded
+subsecond precision and UTC offset when available, without redefining the
+legacy capture timestamp. Unknown precision and timezone remain unknown.
+
+RepresentationProvider supports metadata-only inspection, embedded RAW
+preview extraction, client-supplied rendered previews and explicit full-quality
+decode. Embedded extraction uses rawpy.extract_thumb without postprocess.
+A missing preview or unsupported format is a fallback condition. The existing
+RawConverter continues to use rawpy.postprocess for full-quality analysis.
+
+Each representation declares its own dimensions and coordinate space. A RAW
+thumbnail is not proof of alignment with a demosaiced image or Lightroom edit.
+An edited asset must supply an appropriate rendered representation rather than
+substitute original RAW pixels. The remote burst API currently requests
+client-supplied previews; clients may extract embedded previews without a full
+demosaic. Clients can call extract_embedded_preview_bytes to preserve native
+JPEG bytes and EXIF without decoding or re-encoding them; bitmap previews
+are JPEG-encoded once. Grouping uses reduced JPEG decoder resolution and the
+original oriented aspect ratio, while detection/classification retain native
+preview pixels. Full-quality bytes are requested as necessary. No arbitrary server
+file paths are accepted. See [batch contract](api-layer.md).

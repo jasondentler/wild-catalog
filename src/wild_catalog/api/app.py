@@ -1,6 +1,7 @@
+import asyncio
 import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import Annotated, BinaryIO
 
 from fastapi import Depends, FastAPI, Header, Query, Request
@@ -8,6 +9,8 @@ from fastapi.exception_handlers import http_exception_handler
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import Response
 
+from wild_catalog.api.batch_routes import get_batch_store
+from wild_catalog.api.batch_routes import router as batch_router
 from wild_catalog.api.content_negotiation import select_identify_response_format
 from wild_catalog.api.dependencies import (
     get_identify_pipeline,
@@ -73,11 +76,26 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     preload_inaturalist_taxonomy_data()
     preload_inaturalist_open_range_data()
     preload_identify_pipeline()
-    yield
+    store = get_batch_store()
+
+    async def expire_batches() -> None:
+        while True:
+            await asyncio.sleep(30)
+            store.expire()
+
+    sweeper = asyncio.create_task(expire_batches())
+    try:
+        yield
+    finally:
+        sweeper.cancel()
+        with suppress(asyncio.CancelledError):
+            await sweeper
+        store.close()
 
 
 app = FastAPI(title="Wild Catalog", lifespan=lifespan)
 register_exception_handlers(app)
+app.include_router(batch_router)
 
 
 @app.middleware("http")
@@ -95,6 +113,8 @@ async def limit_content_length(request: Request, call_next):
             raise ContentLengthHeaderIsNotNumberError()
 
         max_upload_bytes = Settings.from_env().max_upload_bytes
+        if request.url.path == "/v1/batches" and request.method == "POST":
+            max_upload_bytes = min(max_upload_bytes, 1_048_576)
         if int(content_length) > max_upload_bytes:
             raise PayloadTooLargeError(max_upload_bytes)
 

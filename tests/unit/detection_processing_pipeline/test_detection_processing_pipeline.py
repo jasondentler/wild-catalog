@@ -300,3 +300,30 @@ def test_detection_processing_pipeline_uses_classifier_when_gps_is_missing() -> 
     assert classifier.classify_calls == [result.cropped_image]
     assert classifier.classify_raw_calls == []
     assert result.predictions[0].taxonomy == ("raw-classifier-fallback",)
+
+def test_geographic_prior_snapshot_is_used_by_direct_classification():
+    class SnapshotService(_RangePriorService):
+        def get_present_taxon_ids(self, gps_coordinates):
+            return {20}
+
+        def generate_prior_mask(self, gps_coordinates, class_index, *, present_taxon_ids):
+            assert present_taxon_ids == frozenset({20})
+            return super().generate_prior_mask(gps_coordinates, class_index)
+
+    pipeline = DetectionProcessingPipeline(
+        ImageCropper(Settings()), _RawClassifier(),
+        range_prior_service=SnapshotService(),
+        logit_conditioner=LogitConditioner(gamma=2.0, epsilon=1e-12, top_k=2),
+        taxonomy_service=_TaxonomyService(),
+    )
+    gps = GpsCoordinates(29.5, -94.5)
+    signature = pipeline.geographic_prior_signature(gps)
+    assert signature == frozenset({20})
+    assert pipeline.geographic_prior_signature(None) is None
+    with Image.new("RGB", (100, 120)) as image:
+        result = pipeline.process(
+            image, Detection(BoundingBox(1, 2, 11, 22), 0.87, 0), gps,
+            geographic_prior_taxon_ids=signature,
+        )
+        assert result.predictions[0].class_id == 1
+        result.cropped_image.close()

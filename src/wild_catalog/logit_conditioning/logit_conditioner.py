@@ -85,6 +85,14 @@ class LogitConditioner:
                         int(class_id),
                         -1,
                     ),
+                    mapped_taxon_id=classifier_output.class_index.mapped_taxon_id_by_class_id.get(
+                        int(class_id),
+                    ),
+                    mapped_scientific_name=(
+                        classifier_output.class_index.mapped_scientific_name_by_class_id.get(
+                            int(class_id),
+                        )
+                    ),
                 )
                 for confidence, class_id in zip(
                     crop_probabilities.detach().cpu(),

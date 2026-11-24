@@ -33,6 +33,18 @@ class DetectionProcessingPipeline:
         self._taxonomy_service = taxonomy_service
         self._name_normalizer = name_normalizer or PredictionNameNormalizer()
 
+    def geographic_prior_signature(
+        self, gps_coordinates: GpsCoordinates | None,
+    ) -> frozenset[int] | None:
+        """Snapshot the effective range prior; None retains exact GPS gating."""
+        if (
+            gps_coordinates is None
+            or self._range_prior_service is None
+            or self._logit_conditioner is None
+        ):
+            return None
+        return frozenset(self._range_prior_service.get_present_taxon_ids(gps_coordinates))
+
     def process(
         self,
         image: Image.Image,
@@ -40,12 +52,14 @@ class DetectionProcessingPipeline:
         gps_coordinates: GpsCoordinates | None = None,
         *,
         common_name_language: str = "en-US",
+        geographic_prior_taxon_ids: frozenset[int] | None = None,
     ) -> IdentifiedObject:
         crop_result = self._cropper.crop(image, detection)
         predictions = tuple(
             self._predict(
                 crop_result.cropped_image,
                 gps_coordinates,
+                geographic_prior_taxon_ids=geographic_prior_taxon_ids,
             )
         )
         predictions = self._taxonomy_service.enrich_predictions(
@@ -65,6 +79,8 @@ class DetectionProcessingPipeline:
         self,
         cropped_image: Image.Image,
         gps_coordinates: GpsCoordinates | None,
+        *,
+        geographic_prior_taxon_ids: frozenset[int] | None = None,
     ):
         if gps_coordinates is None or self._range_prior_service is None:
             return self._classifier.classify(cropped_image)
@@ -73,10 +89,15 @@ class DetectionProcessingPipeline:
             return self._classifier.classify(cropped_image)
 
         raw_output = self._classifier.classify_raw(cropped_image)
-        prior_mask = self._range_prior_service.generate_prior_mask(
-            gps_coordinates,
-            raw_output.class_index,
-        )
+        if geographic_prior_taxon_ids is None:
+            prior_mask = self._range_prior_service.generate_prior_mask(
+                gps_coordinates, raw_output.class_index,
+            )
+        else:
+            prior_mask = self._range_prior_service.generate_prior_mask(
+                gps_coordinates, raw_output.class_index,
+                present_taxon_ids=geographic_prior_taxon_ids,
+            )
 
         return self._logit_conditioner.apply_geographic_prior(
             raw_output,

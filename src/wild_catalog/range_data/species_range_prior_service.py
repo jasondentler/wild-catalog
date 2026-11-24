@@ -33,6 +33,8 @@ class SpeciesRangePriorService:
         self,
         gps_coordinates: GpsCoordinates | None,
         class_index: ClassIndex,
+        *,
+        present_taxon_ids: frozenset[int] | None = None,
     ) -> PriorMask:
         self._validate_class_index(class_index)
 
@@ -44,7 +46,8 @@ class SpeciesRangePriorService:
                 class_index_id=class_index.id,
             )
 
-        present_taxon_ids = self.get_present_taxon_ids(gps_coordinates)
+        if present_taxon_ids is None:
+            present_taxon_ids = frozenset(self.get_present_taxon_ids(gps_coordinates))
 
         values = torch.empty(class_count, dtype=torch.float32)
 

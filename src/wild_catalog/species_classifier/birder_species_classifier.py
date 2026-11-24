@@ -136,6 +136,10 @@ class BirderSpeciesClassifier(Classifier):
                     int(class_id),
                     -1,
                 ),
+                mapped_taxon_id=self.class_index.mapped_taxon_id_by_class_id.get(int(class_id)),
+                mapped_scientific_name=self.class_index.mapped_scientific_name_by_class_id.get(
+                    int(class_id),
+                ),
             )
             for class_id in top_indices
         ]
@@ -161,10 +165,26 @@ class BirderSpeciesClassifier(Classifier):
             class_id: (label,) for class_id, label in self._idx_to_class.items()
         }
 
+        # Numeric model-label prefixes and class indices are legacy range fallbacks,
+        # not verified taxon identifiers. Only explicit mappings can establish identity.
+        mapped_taxon_ids: dict[int, int] = {}
+        mapped_scientific_names: dict[int, str] = {}
+        for class_id, label in self._idx_to_class.items():
+            scientific_name = self._scientific_name_from_label(label)
+            mapped = taxon_id_by_class_id.get(class_id)
+            if mapped is None and scientific_name is not None:
+                mapped = taxon_id_by_scientific_name.get(scientific_name)
+            if mapped is not None and mapped > 0:
+                mapped_taxon_ids[class_id] = mapped
+                if scientific_name is not None:
+                    mapped_scientific_names[class_id] = scientific_name
+
         return ClassIndex(
             id=self.model_name,
             taxon_id_by_class_id=resolved_taxon_id_by_class_id,
             taxonomy_path_by_class_id=taxonomy_path_by_class_id,
+            mapped_taxon_id_by_class_id=mapped_taxon_ids,
+            mapped_scientific_name_by_class_id=mapped_scientific_names,
         )
 
     def _resolve_taxon_ids_by_scientific_name(

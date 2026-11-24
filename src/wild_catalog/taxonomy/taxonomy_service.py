@@ -6,7 +6,7 @@ from wild_catalog.core.taxonomy_name_normalization import (
     normalize_scientific_names,
 )
 from wild_catalog.core.types import GpsCoordinates
-from wild_catalog.identify_pipeline.prediction import Prediction
+from wild_catalog.identify_pipeline.prediction import CanonicalTaxon, Prediction
 from wild_catalog.range_data.species_range_prior_service import SpeciesRangePriorService
 from wild_catalog.taxonomy.taxonomy_store import SQLiteTaxonomyStore, TaxonLineageEntry
 
@@ -68,6 +68,7 @@ class TaxonomyService:
         return replace(
             prediction,
             accepted_taxon_id=accepted_taxon_id,
+            canonical_taxon=self._canonical_taxon(prediction, accepted_taxon_id, lineage),
             taxonomy=tuple(entry.display_name for entry in lineage),
             taxonomy_common_names=tuple(
                 common_names.get(entry.taxon_id, entry.display_name)
@@ -75,6 +76,36 @@ class TaxonomyService:
             ),
             taxonomy_rank_names=tuple(entry.rank for entry in lineage),
         )
+
+    def _canonical_taxon(
+        self,
+        prediction: Prediction,
+        accepted_taxon_id: int,
+        lineage: tuple[TaxonLineageEntry, ...],
+    ) -> CanonicalTaxon | None:
+        if (
+            prediction.mapped_taxon_id != prediction.taxon_id
+            or prediction.taxon_id <= 0
+            or accepted_taxon_id <= 0
+            or lineage[-1].taxon_id != accepted_taxon_id
+        ):
+            return None
+
+        # The existing online name lookup is fuzzy. Confirm a supplied model
+        # scientific name against the local taxonomy, not merely a numeric ID.
+        name = prediction.mapped_scientific_name
+        if name is not None and name.casefold() != lineage[-1].scientific_name.casefold():
+            if prediction.taxon_id == accepted_taxon_id:
+                return None
+            original = self._store.get_lineage(prediction.taxon_id)
+            if (
+                not original
+                or original[-1].taxon_id != prediction.taxon_id
+                or original[-1].scientific_name.casefold() != name.casefold()
+            ):
+                return None
+
+        return CanonicalTaxon(namespace="inaturalist", accepted_id=accepted_taxon_id)
 
     def search(
         self,
@@ -249,6 +280,7 @@ def _pad_unknown_taxon_prediction(prediction: Prediction) -> Prediction:
 
     return replace(
         prediction,
+        canonical_taxon=None,
         taxonomy=_pad_tuple(prediction.taxonomy, length),
         taxonomy_rank_names=_pad_tuple(prediction.taxonomy_rank_names, length),
         taxonomy_common_names=_pad_tuple(prediction.taxonomy_common_names, length),

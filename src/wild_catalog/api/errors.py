@@ -52,7 +52,8 @@ async def request_validation_error_handler(
     logger.info(
         "Request validation failed: request_id=%s errors=%s",
         request_id,
-        exc.errors(),
+        [item.get("type") for item in exc.errors()]
+        if request.url.path.startswith("/v1/batches") else exc.errors(),
     )
 
     return _error_response(

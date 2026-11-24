@@ -267,3 +267,17 @@ def _settings(
         range_prior_cache_h3_resolution=7,
         range_store_database_path=Path("data/range-data/inaturalist-open-range-store.sqlite"),
     )
+
+@pytest.mark.parametrize("snapshot", [frozenset({20}), frozenset()])
+def test_prior_mask_uses_exact_snapshot_even_when_empty(snapshot):
+    store = _FakeStore([])
+    service = SpeciesRangePriorService(_settings(), store=store)
+    class_index = ClassIndex(id="inat21", taxon_id_by_class_id={0: 10, 1: 20})
+    result = service.generate_prior_mask(
+        GpsCoordinates(latitude=29.5, longitude=-94.5),
+        class_index, present_taxon_ids=snapshot,
+    )
+    assert torch.equal(
+        result.values, torch.tensor([0.01, 1.0 if 20 in snapshot else 0.01]),
+    )
+    assert store.point_queries == []

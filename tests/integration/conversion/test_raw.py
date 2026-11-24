@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from wild_catalog.conversion.exceptions import InvalidImageError
+from wild_catalog.conversion.preview import PreviewUnavailableError, extract_embedded_preview
 from wild_catalog.conversion.service import ImageConversionService
 
 pytestmark = pytest.mark.integration
@@ -81,3 +82,27 @@ def test_sample_dng_converts_to_rgb_image() -> None:
     assert result.image.height > 0
     assert result.detected_format == "dng"
     assert result.original_filename == SAMPLE_DNG.name
+
+
+@requires_enabled_integration_suite
+@requires_sample_images
+@requires_rawpy_decoder
+@pytest.mark.parametrize("source", [SAMPLE_CR3, SAMPLE_DNG])
+def test_real_raw_embedded_preview(source: Path) -> None:
+    # A camera may omit an embedded preview or the installed LibRaw may not
+    # support extracting it. Report that capability gap rather than pretending
+    # a synthetic thumbnail validates the real decoder.
+    try:
+        preview = extract_embedded_preview(
+            source, max_pixels=80_000_000, max_bytes=100_000_000,
+        )
+    except PreviewUnavailableError as exc:
+        pytest.skip(f"Embedded preview unavailable for {source.suffix}: {exc}")
+
+    try:
+        assert preview.image.mode == "RGB"
+        assert preview.image.width > 0
+        assert preview.image.height > 0
+        assert preview.coordinate_space == "embedded_preview"
+    finally:
+        preview.image.close()

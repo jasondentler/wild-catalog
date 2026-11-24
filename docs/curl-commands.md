@@ -201,3 +201,39 @@ These commands mirror the scenarios covered by:
 * `tests/integration/api/test_api_layer.py`
 * `tests/integration/conversion/test_standard.py`
 * `tests/integration/conversion/test_raw.py`
+## Experimental batch / burst API
+
+Create a private manifest according to [the batch API contract](api-layer.md).
+Use jq to extract the session token and batch ID. Do not print the token,
+commit the manifest, or share session responses. For remote use, use TLS.
+
+```bash
+api=http://127.0.0.1:8000
+creation="$(curl --fail-with-body -sS "$api/v1/batches" \
+  -H 'Content-Type: application/json' --data-binary @manifest.json)"
+batch_id="$(printf '%s' "$creation" | jq -r .batch_id)"
+batch_token="$(printf '%s' "$creation" | jq -r .batch_token)"
+base="$api/v1/batches/$batch_id"
+printf '%s' "$creation" | jq 'del(.batch_token)'
+
+# Substitute IDs from the current requested array and the matching local file.
+curl --fail-with-body -sS -X PUT "$base/frames/frame-001/representations/preview" \
+  -H "X-Batch-Token: $batch_token" -H 'Content-Type: application/octet-stream' \
+  --data-binary @preview.jpg
+
+# Call advance after resolving all current requested assets.
+curl --fail-with-body -sS -X POST "$base/advance" \
+  -H "X-Batch-Token: $batch_token" --data-binary ''
+
+# If the server requests full-quality data, upload that exact representation.
+# If it cannot be supplied, mark the requested representation unavailable.
+# Repeat until status=completed, replacing provisional results.
+
+# Release the session when finished.
+curl --fail-with-body -sS -X DELETE "$base" -H "X-Batch-Token: $batch_token"
+unset creation batch_token
+```
+
+These are individual request examples, not an automatic client. Only upload
+requested assets; independent mode never requests previews.
+

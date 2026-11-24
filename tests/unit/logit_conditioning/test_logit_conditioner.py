@@ -80,3 +80,23 @@ def test_apply_geographic_prior_returns_empty_batches() -> None:
         )
         == []
     )
+
+
+def test_conditioning_preserves_explicit_mapping_provenance() -> None:
+    raw_output = RawClassifierOutput(
+        probabilities=torch.tensor([[0.9, 0.1]]),
+        class_index=ClassIndex(
+            id="inat21",
+            taxon_id_by_class_id={0: 9744, 1: 3868},
+            mapped_taxon_id_by_class_id={0: 9744},
+            mapped_scientific_name_by_class_id={0: "Agelaius phoeniceus"},
+        ),
+    )
+    mask = PriorMask(values=torch.ones(2), class_index_id="inat21")
+    predictions = LogitConditioner(gamma=1.0, epsilon=1e-12, top_k=2).apply_geographic_prior(
+        raw_output, mask,
+    )[0]
+    assert predictions[0].mapped_taxon_id == 9744
+    assert predictions[0].mapped_scientific_name == "Agelaius phoeniceus"
+    assert predictions[1].taxon_id == 3868
+    assert predictions[1].mapped_taxon_id is None

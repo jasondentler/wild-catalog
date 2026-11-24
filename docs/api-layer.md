@@ -555,3 +555,113 @@ Spanish and English common names, plus scientific names.
   ]
 }
 ```
+
+## Versioned batch identification API (WC-F041 and experimental WC-F001)
+
+The new API is additive; POST /identify remains unchanged. No client filesystem
+is required. A manifest declares stable frame/source/develop IDs and one full
+representation plus an optional preview per frame. Independent mode requests only
+full representations, in windows of four frames by default. Explicitly select
+execution_mode=burst for the experimental preview-first sequence engine.
+Burst windows default to 16 frames; track evidence is isolated per window.
+
+| Endpoint | Behavior |
+| --- | --- |
+| POST /v1/batches | Create a session; returns batch_id, batch_token and requested representations |
+| PUT /v1/batches/{batch_id}/frames/{frame_id}/representations/{representation_id} | Upload requested bytes, optionally check manifest size and SHA-256 |
+| POST /v1/batches/{batch_id}/frames/{frame_id}/representations/{representation_id}/unavailable | Report that a requested representation cannot be supplied |
+| POST /v1/batches/{batch_id}/advance | Execute the current window when all requested inputs are resolved; return cumulative results and next requests |
+| DELETE /v1/batches/{batch_id} | Release session and temporary files |
+
+Send the X-Batch-Token header with every operation after creation. The token is
+separate from the URL ID. Treat it as a bearer secret, use TLS for remote
+connections, and do not log or share the creation response. This is a
+single-worker in-process session API, not a durable asynchronous job system:
+sessions expire after 15 idle minutes and are lost on restart. The service should
+be deployed behind the existing trusted-network/access controls; session tokens
+are not general user authentication. Current defaults: 256 frames per manifest,
+eight concurrent sessions, 32 GB cumulative accepted bytes per session, existing
+per-upload byte/pixel limits, 1 MiB declared manifest limit. Asset uploads are
+also checked by actual bytes, and processed uploads are removed from temporary
+storage. An unavailable input yields failed rather than no_detection.
+
+Result order matches manifest order, even if uploads arrive out of order.
+need_input with an empty requested array means the current window is ready for
+advance. Completed results are stable across repeated advance calls; identical
+asset retries are idempotent, conflicting retries are rejected. Coordinate
+space and normalized dimensions identify the actual image analyzed, not an
+assumed original RAW or edited crop coordinate system. Taxonomy hypotheses
+include a canonical namespace and taxon ID when verified, or null when unresolved.
+The result is uncertain if detected objects lack a verified top hypothesis.
+
+Example manifest:
+
+```json
+{
+  "schema_version": 1,
+  "execution_mode": "independent",
+  "frames": [
+    {
+      "frame_id": "frame-001",
+      "source_id": "photo-001",
+      "captured_at": "2026-11-24T07:15:00.123-06:00",
+      "fractional_digits": 3,
+      "representations": [
+        {
+          "representation_id": "full",
+          "role": "full",
+          "filename": "DSC00001.ARW"
+        }
+      ]
+    }
+  ]
+}
+```
+
+### Experimental burst mode
+
+Set execution_mode to burst. For each frame, declare a preview representation
+(e.g. a camera-embedded JPEG extracted locally without RAW demosaic) and a full
+representation (the original RAW or a matching edited rendition). Supply camera,
+session and precise capture metadata, and either gps coordinates or gps_absent=true
+when absence is known. Unknown GPS falls back to the full asset's EXIF metadata.
+The preview must represent the declared source/develop identity; the server
+cannot independently verify that a client supplied an authentic matching preview.
+
+Follow the requested array after each response, uploading only requested
+representations or declaring them unavailable. Call advance whenever requested
+is empty, including on creation; it can discover new full-quality requests.
+Continue until status=completed. Uploads of the same representation and digest
+are idempotent, including after processing. Preview and full representation IDs
+are distinct; geometry is always expressed in the coordinate space actually
+analyzed, with no assumed mapping to original RAW coordinates.
+
+Each response contains cumulative results. Results in provisional_frame_ids
+may change review status while the current window is open. Replace earlier
+provisional records with the latest returned results rather than append-only
+merging. Never write final species keywords from provisional records.
+Track IDs are scoped to the batch and window. An object includes
+identification_provenance (direct or propagated), evidence_frame_ids,
+review_required, geometry_clipped and any conflict_evidence_frame_ids. Minor
+preview rounding overflow (up to two pixels) is clipped; larger overflow
+requires full-quality analysis. Clipping never establishes a cross-image transform. Direct conflicting
+observations can flag previously emitted members of a track for review.
+
+Burst operation_counts report cumulative unique accepted upload bytes, preview
+and full decode attempts (including reduced_preview_decodes as a subset of
+preview_decode_attempts), detector and classifier input attempts, reused
+classifier inputs for accepted preview results, and fallback frame count.
+These are application adapter counters, not hardware model-forward counters.
+Duplicate/rejected uploads are excluded from received_bytes; actual network
+traffic may be larger. JPEG planning uses decoder-level scaling; inference
+uses the native preview resolution. No decoded images are cached across calls.
+After two consecutive preview escalations, subsequent frames in that group
+request full-quality analysis directly. A new group resets this safeguard.
+
+Independent mode remains available as the reference and force-independent
+fallback. Burst mode is opt-in and experimental. Selected real RAW bird
+sequences showed meaningful in-process speedup; independent labeled recall,
+taxonomic accuracy and remote throughput validation remain outstanding. There is no guarantee of
+speedup or unchanged detection recall; detection runs on each analyzed frame,
+and difficult previews can require full-quality reanalysis. No filesystem
+co-location, persistent job storage or Lightroom catalog writes are assumed.

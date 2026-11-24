@@ -230,3 +230,23 @@ def test_birder_species_classifier_uses_numeric_label_when_class_is_unknown() ->
 
     assert predictions[0].class_id == 1
     assert predictions[0].taxonomy == ("1",)
+
+
+def test_explicit_taxon_mapping_is_distinct_from_legacy_model_prefix() -> None:
+    classifier = BirderSpeciesClassifier(
+        Settings(species_classifier_top_k=2),
+        device="cpu",
+        model=SimpleNamespace(),
+        model_info=SimpleNamespace(
+            class_to_idx={"03867_Agelaius_phoeniceus": 0, "03868_Agelaius_tricolor": 1},
+        ),
+        transform=SimpleNamespace(),
+        infer_image=lambda *args, **kwargs: (np.array([[0.9, 0.1]]), None),
+        taxon_id_by_scientific_name={"Agelaius phoeniceus": 9744},
+    )
+    predictions = classifier.classify(Image.new("RGB", (8, 8)))
+    assert predictions[0].mapped_taxon_id == 9744
+    assert predictions[0].mapped_scientific_name == "Agelaius phoeniceus"
+    assert predictions[1].taxon_id == 3868
+    assert predictions[1].mapped_taxon_id is None
+    assert predictions[1].mapped_scientific_name is None

@@ -6,6 +6,7 @@ from typing import Any, BinaryIO
 
 import exifread
 
+from wild_catalog.conversion.capture_time import CaptureTime, parse_capture_time
 from wild_catalog.conversion.types import ExtractedMetadata
 from wild_catalog.core.types import GpsCoordinates
 
@@ -27,6 +28,7 @@ def extract_metadata(image_file: BinaryIO) -> ExtractedMetadata:
         original_filename=None,
         gps_coordinates=_extract_gps_coordinates(tags),
         captured_at=_extract_captured_at(tags),
+        capture_time=_extract_precise_capture_time(tags),
     )
 
 
@@ -64,6 +66,24 @@ def _ratio_to_float(value: Any) -> float:
         return float(Fraction(value.num, value.den))
 
     return float(value)
+
+
+def _extract_precise_capture_time(tags: dict[str, Any]) -> CaptureTime | None:
+    # Pair subseconds and offset with the date they describe. Never mix the
+    # original capture tags with the generic modification timestamp tags.
+    if tags.get("EXIF DateTimeOriginal"):
+        date = tags.get("EXIF DateTimeOriginal")
+        subseconds = tags.get("EXIF SubSecTimeOriginal")
+        offset = tags.get("EXIF OffsetTimeOriginal")
+    else:
+        date = tags.get("Image DateTime")
+        subseconds = tags.get("EXIF SubSecTime")
+        offset = tags.get("EXIF OffsetTime")
+    return parse_capture_time(
+        str(date) if date is not None else None,
+        str(subseconds) if subseconds is not None else None,
+        str(offset) if offset is not None else None,
+    )
 
 
 def _extract_captured_at(tags: dict[str, Any]) -> datetime | None:

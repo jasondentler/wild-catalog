@@ -282,3 +282,51 @@ def test_identify_pipeline_uses_injected_detection_processing_pipeline() -> None
 
     assert processing_calls == [(image, retained_detection, None, "es-MX")]
     assert result.objects[0].bounding_box == retained_detection.box
+
+
+def test_detect_pixels_deduplicates_without_classifying() -> None:
+    weak = Detection(BoundingBox(0, 0, 20, 20), 0.4, 0)
+    strong = Detection(BoundingBox(1, 1, 21, 21), 0.9, 0)
+    detector = _Detector([weak, strong])
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Detection-only path must not classify")
+
+    conversion = _Conversion()
+    pipeline = IdentifyPipeline(
+        Settings(),
+        conversion,
+        detector,
+        detection_deduplicator=DetectionDeduplicator(),
+        detection_processing_pipeline=SimpleNamespace(process=forbidden),
+    )
+    with Image.new("RGB", (100, 100)) as image:
+        assert pipeline.detect_pixels(image) == [strong]
+        assert detector.calls == [image]
+    assert not conversion.calls
+
+
+def test_classify_detection_does_not_redetect() -> None:
+    selected = Detection(BoundingBox(0, 0, 20, 20), 0.9, 0)
+    detector = _Detector([])
+    calls = []
+    gps = GpsCoordinates(12, 34)
+
+    def process(image, detection, gps_coordinates, *, common_name_language):
+        calls.append((detection, gps_coordinates, common_name_language))
+        return IdentifiedObject(detection.box, detection.box, ())
+
+    pipeline = IdentifyPipeline(
+        Settings(),
+        _Conversion(),
+        detector,
+        detection_deduplicator=DetectionDeduplicator(),
+        detection_processing_pipeline=SimpleNamespace(process=process),
+    )
+    with Image.new("RGB", (100, 100)) as image:
+        result = pipeline.classify_detection(
+            image, selected, gps, common_name_language="es-MX",
+        )
+    assert result.bounding_box == selected.box
+    assert calls == [(selected, gps, "es-MX")]
+    assert not detector.calls
