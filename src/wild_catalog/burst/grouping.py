@@ -59,8 +59,9 @@ def _split_reason(
 
     explicit = current.burst_id is not None
     # Time proximity alone is insufficient. Without an explicit burst hint,
-    # require a known camera AND session plus declared subsecond precision.
-    if not explicit and (current.camera_id is None or current.session_id is None):
+    # require a client-supplied session plus declared subsecond precision.
+    # Camera identity is optional; differences in supplied IDs still split.
+    if not explicit and current.session_id is None:
         return "missing_sequence_context"
     if previous.source_id == current.source_id:
         # Virtual copies/repeated source IDs are not new capture events.

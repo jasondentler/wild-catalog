@@ -1,4 +1,6 @@
 import hashlib
+import json
+from collections import namedtuple
 from io import BytesIO
 from pathlib import Path
 
@@ -9,7 +11,8 @@ from PIL import Image, ImageDraw
 from wild_catalog.api.app import app
 from wild_catalog.api.batch_routes import get_batch_store
 from wild_catalog.api.batch_sessions import BatchLimits, BatchStore
-from wild_catalog.api.dependencies import get_identify_pipeline
+from wild_catalog.api.dependencies import get_identify_pipeline, get_settings
+from wild_catalog.core.settings import Settings
 from wild_catalog.core.types import BoundingBox, Detection, GpsCoordinates
 from wild_catalog.identify_pipeline.identified_object import IdentifiedObject
 from wild_catalog.identify_pipeline.prediction import CanonicalTaxon, Prediction
@@ -128,6 +131,51 @@ def test_remote_window_order_and_idempotent_advance(batch_client):
     assert len(pipeline.calls) == 3
 
 
+def test_compact_progress_keeps_final_results(batch_client):
+    client, _, _ = batch_client
+    data = jpeg()
+    base, headers, initial = create(
+        client, [frame("a", data), frame("b", data), frame("c", data)],
+        compact_progress=True,
+    )
+    assert initial["finalized_frame_count"] == 0
+    assert put(client, base, headers, "a", data).status_code == 200
+    assert put(client, base, headers, "b", data).status_code == 200
+    first = advance(client, base, headers)
+    assert first["results"] == []
+    assert first["finalized_frame_count"] == 2
+    assert put(client, base, headers, "c", data).json()["finalized_frame_count"] == 2
+    final = advance(client, base, headers)
+    assert final["status"] == "completed"
+    assert [r["frame_id"] for r in final["results"]] == ["a", "b", "c"]
+
+
+def test_storage_reserve_stops_upload_and_advance(
+    batch_client, monkeypatch,
+):
+    client, pipeline, store = batch_client
+    data = jpeg()
+    base, headers, _ = create(client, [frame("a", data)])
+    session = next(iter(store._sessions.values()))
+    session.limits = BatchLimits(window=2, min_free_bytes=1000)
+    usage = namedtuple("Usage", "total used free")
+    monkeypatch.setattr(
+        "wild_catalog.api.batch_sessions.shutil.disk_usage", lambda _: usage(2000, 1500, 500),
+    )
+    response = put(client, base, headers, "a", data)
+    assert response.status_code == 507
+    assert not session.assets
+    assert not list(Path(session.directory.name).iterdir())
+    assert client.post(base + "/advance", headers=headers).status_code == 507
+    assert not pipeline.calls
+    monkeypatch.setattr(
+        "wild_catalog.api.batch_sessions.shutil.disk_usage",
+        lambda _: usage(10000, 0, 10000),
+    )
+    assert put(client, base, headers, "a", data).status_code == 200
+    assert advance(client, base, headers)["status"] == "completed"
+
+
 def test_digest_validation_and_conflicting_retry(batch_client):
     client, _, _ = batch_client
     data = jpeg()
@@ -240,6 +288,94 @@ def burst_client():
         store.close()
         app.dependency_overrides.clear()
         app.dependency_overrides.update(overrides)
+
+
+def test_archive_keeps_rejected_and_retained_evidence_after_session_delete(
+    burst_client, tmp_path, monkeypatch,
+):
+    client, pipeline, _ = burst_client
+    monkeypatch.setitem(
+        app.dependency_overrides, get_settings,
+        lambda: Settings(response_archive_dir=tmp_path),
+    )
+    monkeypatch.setattr(pipeline, "detect_pixels", lambda image: [
+        Detection(BoundingBox(100, 100, 240, 240), 0.95, 0),
+        Detection(BoundingBox(300, 300, 440, 440), 0.4, 0),
+    ])
+    monkeypatch.setattr(
+        "wild_catalog.burst.pipeline.crop_detail",
+        lambda image, box: 0.08 if box.xmin == 100 else 0.02,
+    )
+    base, headers, initial = create(
+        client, [burst_frame(0), burst_frame(1)], execution_mode="burst",
+        archive_evidence=True, archive_run_id="run-test",
+        burst_min_detection_confidence=0.6, burst_min_crop_detail=0.05,
+    )
+    data = burst_jpeg()
+    for index in range(2):
+        assert put(client, base, headers, f"f{index}", data, "preview").status_code == 200
+    progress = advance(client, base, headers)
+    while progress["status"] != "completed":
+        for request in progress["requested"]:
+            assert put(
+                client, base, headers, request["frame_id"], data, request["representation_id"],
+            ).status_code == 200
+        progress = advance(client, base, headers)
+    path = tmp_path / "batches" / f"{initial['batch_id']}.json"
+    archive = json.loads(path.read_text())
+    assert archive["manifest"]["archive_run_id"] == "run-test"
+    assert archive["progress"] == progress
+    assert len(archive["detector_attempts"]) == 4
+    assert len(archive["classifier_attempts"]) == 2
+    assert len(archive["asset_receipts"]) == 4
+    for attempt in archive["detector_attempts"]:
+        assert (path.parent / archive["crop_directory"] / attempt["frame_image"]).is_file()
+        retained, rejected = attempt["detections"]
+        assert retained["disposition"] == "retained"
+        assert rejected["disposition"] == "confidence"
+        assert rejected["confidence_failed"] is True
+        assert rejected["detail_failed"] is True
+        assert rejected["crop_detail"] == 0.02
+        for candidate in (retained, rejected):
+            assert (path.parent / archive["crop_directory"] / candidate["crop_file"]).is_file()
+    assert advance(client, base, headers) == progress
+    assert client.delete(base, headers=headers).status_code == 204
+    assert path.exists()
+    assert len(json.loads(path.read_text())["detector_attempts"]) == 4
+
+
+def test_analysis_archives_final_crops_and_groups_without_review_cache(
+    burst_client, tmp_path, monkeypatch,
+):
+    client, _, store = burst_client
+    monkeypatch.setitem(
+        app.dependency_overrides, get_settings,
+        lambda: Settings(response_archive_dir=tmp_path),
+    )
+    base, headers, initial = create(
+        client, [burst_frame(0), burst_frame(1)], execution_mode="burst",
+        archive_evidence=True, include_review_groups=True,
+        include_review_images=False,
+    )
+    for index in range(2):
+        assert put(client, base, headers, f"f{index}", burst_jpeg(), "preview").status_code == 200
+    progress = advance(client, base, headers)
+    assert progress["status"] == "completed"
+    objects = [result["objects"][0] for result in progress["results"]]
+    assert objects[0]["review_group_id"]
+    assert objects[0]["review_group_id"] == objects[1]["review_group_id"]
+    session = next(iter(store._sessions.values()))
+    assert not session.review_images
+    path = tmp_path / "batches" / f"{initial['batch_id']}.json"
+    archive = json.loads(path.read_text())
+    assert set(archive["final_evidence"]) == {"f0", "f1"}
+    for evidence in archive["final_evidence"].values():
+        assert evidence["objects"][0]["object_index"] == 1
+        assert (path.parent / archive["crop_directory"] / evidence["frame_image"]).is_file()
+        crop_directory = path.parent / archive["crop_directory"]
+        assert (crop_directory / evidence["objects"][0]["crop_file"]).is_file()
+    assert client.delete(base, headers=headers).status_code == 204
+    assert path.exists()
 
 
 def test_burst_remote_preview_only_multiple_windows(burst_client):
@@ -439,3 +575,25 @@ def test_burst_review_crops_survive_window_cleanup_without_reanalysis(burst_clie
             assert crop.size == (140, 140)
     assert pipeline.detector_inputs == 4
     assert pipeline.classifier_inputs == 1
+
+
+def test_batch_uses_manifest_metadata_without_reading_source_exif(batch_client, monkeypatch):
+    client, pipeline, _ = batch_client
+
+    def reject_metadata(_):
+        pytest.fail("Batch must not extract source metadata")
+
+    monkeypatch.setattr(
+        "wild_catalog.conversion.service.extract_metadata_from_bytes", reject_metadata,
+    )
+    data = jpeg()
+    frames = [frame("a"), frame("b")]
+    frames[0]["gps"] = {"latitude": 12, "longitude": 34}
+    base, headers, _ = create(client, frames)
+    for item in frames:
+        assert put(client, base, headers, item["frame_id"], data).status_code == 200
+    final = advance(client, base, headers)
+    assert final["status"] == "completed"
+    assert [item["status"] for item in final["results"]] == ["identified", "identified"]
+    assert pipeline.calls[0][1] == GpsCoordinates(12, 34)
+    assert pipeline.calls[1][1] is None

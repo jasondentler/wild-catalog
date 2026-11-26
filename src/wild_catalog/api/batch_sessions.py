@@ -5,9 +5,11 @@ Single-worker in-process state is intentional; durable jobs are WC-F042.
 """
 
 import asyncio
+import errno
 import hashlib
 import logging
 import secrets
+import shutil
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -18,6 +20,7 @@ from time import monotonic
 from PIL import Image
 
 from wild_catalog.burst.pipeline import BurstMetrics, BurstWindow
+from wild_catalog.burst.review_regions import ReviewRegions
 from wild_catalog.conversion.representations import RepresentationProvider
 from wild_catalog.core.errors import BadRequestError, PayloadTooLargeError, WildCatalogError
 from wild_catalog.identify_pipeline.batch_models import (
@@ -61,6 +64,12 @@ class BatchCapacityError(WildCatalogError):
     status_code = 503
 
 
+class BatchStorageError(WildCatalogError):
+    code = "batch_storage_low"
+    message = "Insufficient disk space for safe processing; saved archives are retained."
+    status_code = 507
+
+
 @dataclass(frozen=True, slots=True)
 class BatchLimits:
     window: int = 4
@@ -71,6 +80,7 @@ class BatchLimits:
     upload_timeout_seconds: float = 120
     max_review_bytes: int = 64 * 1024 * 1024
     max_review_images: int = 2048
+    min_free_bytes: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +108,70 @@ class BatchSession:
     burst_totals: BurstMetrics = field(default_factory=BurstMetrics)
     review_images: dict[tuple[str, int], bytes] = field(default_factory=dict)
     review_bytes: int = 0
+    review_regions: ReviewRegions = field(default_factory=ReviewRegions)
+    detection_evidence: list[dict[str, object]] = field(default_factory=list)
+    evidence_crop_dir: Path | None = None
+    final_evidence: dict[str, dict[str, object]] = field(default_factory=dict)
+
+    def check_storage(self, path: Path, required: int = 0) -> int:
+        # Check the existing parent for an archive directory not yet created.
+        while not path.exists():
+            path = path.parent
+        free = shutil.disk_usage(path).free
+        if free < self.limits.min_free_bytes + required:
+            logger.warning("Batch %s stopped: free=%d required=%d reserve=%d",
+                           self.batch_id, free, required, self.limits.min_free_bytes)
+            raise BatchStorageError()
+        return free
+
+    def retain_final_evidence(self, result: BatchFrameResult, image: Image.Image) -> None:
+        if self.evidence_crop_dir is not None:
+            directory = self.evidence_crop_dir
+            directory.mkdir(parents=True, exist_ok=True)
+            # Use server-generated sequential names, never client identifiers as paths.
+            prefix = f"final-{len(self.final_evidence):04d}"
+            frame_name = f"{prefix}-frame.jpg"
+            context = encode_review_crop(image, (0, 0, image.width, image.height))
+            if context is not None:
+                (directory / frame_name).write_bytes(context)
+            objects = []
+            for index, obj in enumerate(result.objects, start=1):
+                name = f"{prefix}-{index:03d}.jpg"
+                crop = encode_review_crop(image, obj.bounding_box)
+                if crop is not None:
+                    (directory / name).write_bytes(crop)
+                objects.append({
+                    "object_index": index,
+                    "bounding_box": list(obj.bounding_box),
+                    "crop_file": name if crop is not None else None,
+                })
+            self.final_evidence[result.frame_id] = {
+                "coordinate_space": result.coordinate_space,
+                "frame_image": frame_name if context is not None else None,
+                "objects": objects,
+            }
+        self.retain_review_images(result, image)
+
+    def record_evidence(self, entry: dict[str, object], image: Image.Image) -> None:
+        detections = entry.get("detections")
+        if self.evidence_crop_dir is not None and isinstance(detections, list):
+            self.evidence_crop_dir.mkdir(parents=True, exist_ok=True)
+            context_name = f"{len(self.detection_evidence):06d}-frame.jpg"
+            context = encode_review_crop(image, (0, 0, image.width, image.height))
+            if context is not None:
+                (self.evidence_crop_dir / context_name).write_bytes(context)
+                entry["frame_image"] = context_name
+            else:
+                entry["frame_image"] = None
+            for index, detection in enumerate(detections):
+                name = f"{len(self.detection_evidence):06d}-{index:03d}.jpg"
+                crop = encode_review_crop(image, tuple(detection["bounding_box"]))
+                if crop is not None:
+                    (self.evidence_crop_dir / name).write_bytes(crop)
+                    detection["crop_file"] = name
+                else:
+                    detection["crop_file"] = None
+        self.detection_evidence.append(entry)
 
     def window(self) -> tuple[FrameSpec, ...]:
         start = len(self.results)
@@ -125,8 +199,20 @@ class BatchSession:
         if self.burst is None and self.window():
             self.burst = BurstWindow(
                 self.window(),
+                min_detection_confidence=self.manifest.burst_min_detection_confidence,
+                min_crop_detail=self.manifest.burst_min_crop_detail,
+                evidence_sink=(
+                    self.record_evidence if self.manifest.archive_evidence else None
+                ),
+                review_regions=(
+                    self.review_regions
+                    if self.manifest.include_review_images or self.manifest.include_review_groups
+                    else None
+                ),
                 review_sink=(
-                    self.retain_review_images if self.manifest.include_review_images else None
+                    self.retain_final_evidence
+                    if self.manifest.include_review_images or self.manifest.archive_evidence
+                    else None
                 ),
             )
 
@@ -250,6 +336,10 @@ class BatchSession:
         if key in self.unavailable:
             raise BatchConflictError("Representation was declared unavailable.")
         existing = self.assets.get(key)
+        self.check_storage(
+            Path(self.directory.name),
+            0 if existing is not None else spec.byte_count or self.max_upload_bytes,
+        )
         path = Path(self.directory.name) / secrets.token_hex(16)
         size = 0
         digest = hashlib.sha256()
@@ -281,6 +371,10 @@ class BatchSession:
             return self.progress()
         except TimeoutError as exc:
             raise BadRequestError("Representation upload timed out.") from exc
+        except OSError as exc:
+            if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+                raise BatchStorageError() from exc
+            raise
         finally:
             # A successfully stored asset is retained until processing; all
             # partial uploads, conflicting retries and duplicates are removed.
@@ -335,6 +429,7 @@ class BatchSession:
     def close(self) -> None:
         self.review_images.clear()
         self.review_bytes = 0
+        self.review_regions.break_sequence()
         self.directory.cleanup()
 
 
@@ -351,6 +446,7 @@ class BatchStore:
             or self.limits.max_total_bytes < 1 or self.limits.idle_seconds <= 0
             or self.limits.upload_timeout_seconds <= 0
             or self.limits.max_review_bytes < 1 or self.limits.max_review_images < 1
+            or self.limits.min_free_bytes < 0
         ):
             raise ValueError("Batch limits must be positive.")
         self._clock = clock

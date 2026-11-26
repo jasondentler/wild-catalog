@@ -4,14 +4,19 @@ import hashlib
 import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from math import isfinite
 
+from PIL import Image
+
+from wild_catalog.burst.crop_quality import crop_detail
 from wild_catalog.burst.evidence import EvidenceContext, EvidencePolicy, confident_taxon
 from wild_catalog.burst.grouping import GroupingPolicy, group_frames
 from wild_catalog.burst.keyframes import KeyframePolicy, select_keyframes
 from wild_catalog.burst.previews import PreviewFeatures, describe_preview
+from wild_catalog.burst.review_regions import ReviewRegions
 from wild_catalog.burst.selective_classification import SelectiveClassifier, SubjectIdentification
 from wild_catalog.burst.tracking import SubjectTracker, TrackingPolicy
-from wild_catalog.burst.verification import VerificationPolicy, verify_frame
+from wild_catalog.burst.verification import VerificationPolicy, VerifiedFrame, verify_frame
 from wild_catalog.conversion.format_sniffing import ImageFormat, sniff_image_format
 from wild_catalog.conversion.preview import PreviewUnavailableError
 from wild_catalog.conversion.representations import (
@@ -36,6 +41,7 @@ from wild_catalog.identify_pipeline.review_images import ReviewImageSink
 logger = logging.getLogger(__name__)
 AssetReader = Callable[[AssetRequest], bytes | None]
 AssetReady = Callable[[AssetRequest], bool]
+DetectionEvidenceSink = Callable[[dict[str, object], Image.Image], None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,14 +87,30 @@ class BurstWindow:
         evidence: EvidencePolicy | None = None,
         max_consecutive_preview_fallbacks: int = 2,
         review_sink: ReviewImageSink | None = None,
+        review_regions: ReviewRegions | None = None,
+        min_detection_confidence: float = 0.0,
+        min_crop_detail: float = 0.0,
+        evidence_sink: DetectionEvidenceSink | None = None,
     ) -> None:
         self.frames = tuple(frames)
         self._review_sink = review_sink
+        self._evidence_sink = evidence_sink
+        self._review_regions = review_regions
+        if not isfinite(min_detection_confidence) or not 0 <= min_detection_confidence <= 1:
+            raise ValueError("Invalid detector confidence floor")
+        self._min_detection_confidence = min_detection_confidence
+        if not isfinite(min_crop_detail) or not 0 <= min_crop_detail <= 1:
+            raise ValueError("Invalid crop detail floor")
+        self._min_crop_detail = min_crop_detail
+        self._features: dict[str, PreviewFeatures] = {}
         self._grouping = grouping or GroupingPolicy()
         self._keyframes = keyframes or KeyframePolicy()
         self._verification = verification or VerificationPolicy()
         self._evidence = evidence or EvidencePolicy()
         self._tracker = SubjectTracker(tracking)
+        # Independent geometry-only associations for consecutive RAW fallbacks.
+        # Never use these to inherit classifier predictions.
+        self._review_tracker = SubjectTracker(tracking)
         self._classifier = SelectiveClassifier(self._evidence)
         if max_consecutive_preview_fallbacks < 1:
             raise ValueError("Preview fallback limit must be positive")
@@ -152,6 +174,7 @@ class BurstWindow:
             raise AssetUnavailableError("asset_digest_mismatch")
         return ImageAsset(
             frame.source_id, spec.representation_id, spec.filename, content, frame.develop_id,
+            read_source_metadata=False,
         )
 
     def _load(
@@ -177,12 +200,10 @@ class BurstWindow:
         return representation
 
     @staticmethod
-    def _gps(frame: FrameSpec, representation: ImageRepresentation) -> GpsCoordinates | None:
+    def _gps(frame: FrameSpec) -> GpsCoordinates | None:
         if frame.gps is not None:
             return GpsCoordinates(frame.gps.latitude, frame.gps.longitude)
-        if frame.gps_absent:
-            return None
-        return representation.gps_coordinates
+        return None
 
     def _planning_features(
         self, frame: FrameSpec, spec: RepresentationSpec,
@@ -231,6 +252,7 @@ class BurstWindow:
                 logger.info("Preview planning failed: %s", type(exc).__name__)
                 self._preview_failures[frame.frame_id] = "preview_unavailable"
 
+        self._features = features
         for group in group_frames(self.frames, features, self._grouping):
             self._group_starts.add(group.frame_ids[0])
             if len(group.frame_ids) == 1:
@@ -254,17 +276,30 @@ class BurstWindow:
         self._count("classifier_inputs")
         if geographic_prior_taxon_ids is None:
             result = pipeline.classify_detection(
-                representation.image, detection, self._gps(frame, representation),
+                representation.image, detection, self._gps(frame),
                 common_name_language=frame.common_name_language,
             )
         else:
             result = pipeline.classify_detection(
-                representation.image, detection, self._gps(frame, representation),
+                representation.image, detection, self._gps(frame),
                 common_name_language=frame.common_name_language,
                 geographic_prior_taxon_ids=geographic_prior_taxon_ids,
             )
         try:
-            return tuple(result.predictions)
+            predictions = tuple(result.predictions)
+            if self._evidence_sink is not None:
+                box = detection.box
+                self._evidence_sink({
+                    "kind": "classification",
+                    "frame_id": frame.frame_id,
+                    "coordinate_space": representation.coordinate_space,
+                    "bounding_box": [box.xmin, box.ymin, box.xmax, box.ymax],
+                    "predictions": [
+                        TaxonHypothesis.from_prediction(item).model_dump(mode="json")
+                        for item in predictions
+                    ],
+                }, representation.image)
+            return predictions
         finally:
             crop = result.cropped_image
             if crop is not None and crop is not representation.image:
@@ -281,6 +316,7 @@ class BurstWindow:
             geometry_clipped=geometry_clipped,
             predictions=tuple(TaxonHypothesis.from_prediction(p) for p in item.predictions),
             track_id=track_id,
+            detection_confidence=item.detection.confidence,
             identification_provenance=item.provenance,
             evidence_frame_ids=item.evidence_frame_ids,
             conflict_evidence_frame_ids=item.conflict_evidence_frame_ids,
@@ -294,7 +330,22 @@ class BurstWindow:
         representation: ImageRepresentation,
         objects: tuple[BatchObject, ...],
         fallback: str | None = None,
+        *,
+        verified: VerifiedFrame,
+        suppressed_low_confidence: int = 0,
+        suppressed_low_detail: int = 0,
     ) -> BatchFrameResult:
+        if self._review_regions is not None:
+            groups = self._review_regions.advance(
+                frame, self._features.get(frame.frame_id),
+                representation.coordinate_space, verified.subjects,
+                dimensions=verified.dimensions,
+                track_ids=tuple(obj.track_id for obj in objects),
+            )
+            objects = tuple(
+                obj.model_copy(update={"review_group_id": group})
+                for obj, group in zip(objects, groups, strict=True)
+            )
         width, height = representation.dimensions
         status = "no_detection"
         if objects:
@@ -307,6 +358,12 @@ class BurstWindow:
             height=height,
             objects=objects,
             fallback_reason=fallback,
+            suppressed_detections=suppressed_low_confidence + suppressed_low_detail,
+            suppressed_low_confidence=suppressed_low_confidence,
+            suppressed_low_detail=suppressed_low_detail,
+            review_group_boundary=(
+                self._review_regions.last_boundary if self._review_regions is not None else None
+            ),
         )
         if self._review_sink is not None:
             self._review_sink(result, representation.image)
@@ -333,6 +390,61 @@ class BurstWindow:
                     "objects": updated, "status": "uncertain",
                 })
 
+    def _filter_detections(
+        self, image: Image.Image, detections: Sequence[Detection],
+        *, frame: FrameSpec, representation: ImageRepresentation,
+    ) -> tuple[list[Detection], int, int]:
+        kept = []
+        evidence = []
+        low_confidence = low_detail = 0
+        for item in detections:
+            # Keep malformed geometry for explicit verification rather than
+            # silently masking an invalid detector result.
+            box = item.box
+            valid = (
+                0 <= box.xmin < box.xmax <= image.width
+                and 0 <= box.ymin < box.ymax <= image.height
+            )
+            confidence_failed = valid and item.confidence < self._min_detection_confidence
+            score = None
+            if valid and (
+                self._evidence_sink is not None
+                or (not confidence_failed and self._min_crop_detail > 0)
+            ):
+                score = crop_detail(image, box)
+            detail_failed = score is not None and score < self._min_crop_detail
+            if self._evidence_sink is not None:
+                evidence.append({
+                    "bounding_box": [box.xmin, box.ymin, box.xmax, box.ymax],
+                    "class_id": item.class_id,
+                    "label": item.label,
+                    "confidence": item.confidence,
+                    "crop_detail": score,
+                    "valid_geometry": valid,
+                    "confidence_failed": confidence_failed,
+                    "detail_failed": detail_failed,
+                    "disposition": (
+                        "confidence" if confidence_failed else "detail" if detail_failed
+                        else "retained"
+                    ),
+                })
+            if confidence_failed:
+                low_confidence += 1
+            elif detail_failed:
+                low_detail += 1
+            else:
+                kept.append(item)
+        if self._evidence_sink is not None:
+            self._evidence_sink({
+                "kind": "detection",
+                "frame_id": frame.frame_id,
+                "coordinate_space": representation.coordinate_space,
+                "width": image.width,
+                "height": image.height,
+                "detections": evidence,
+            }, image)
+        return kept, low_confidence, low_detail
+
     def _preview(
         self,
         frame: FrameSpec,
@@ -344,7 +456,14 @@ class BurstWindow:
         representation = self._load(frame, spec, read, provider)
         try:
             self._count("detector_inputs")
-            detections = pipeline.detect_pixels(representation.image)
+            detections, low_confidence, low_detail = self._filter_detections(
+                representation.image, pipeline.detect_pixels(representation.image),
+                frame=frame, representation=representation,
+            )
+            # Never discard a preview candidate definitively. Recheck all
+            # detections against the full representation, even in mixed frames.
+            if low_confidence or low_detail:
+                return "preview_detection_filter"
             verified = verify_frame(
                 frame.frame_id, representation.image, detections,
                 is_preview=True, policy=self._verification,
@@ -352,7 +471,7 @@ class BurstWindow:
             if verified.requires_full_quality:
                 return verified.reasons[0]
             tracked = self._tracker.advance(verified)
-            gps = self._gps(frame, representation)
+            gps = self._gps(frame)
             signature = None
             signature_provider = getattr(pipeline, "geographic_prior_signature", None)
             if gps is not None and callable(signature_provider):
@@ -385,8 +504,22 @@ class BurstWindow:
                 obj.conflict_evidence_frame_ids for obj in objects
             ):
                 return "uncertain_preview_identification"
+            # These are verified detector associations, regardless of taxonomic
+            # disagreement. They authorize human review only.
+            reusable = {
+                assignment.observation.detection
+                for assignment in tracked.assignments
+                if assignment.observation.reusable and not tracked.requires_independent
+            }
+            objects = tuple(
+                obj.model_copy(update={"review_track_id": obj.track_id})
+                if item.detection in reusable and not obj.geometry_clipped else obj
+                for item, obj in zip(result.subjects, objects, strict=True)
+            )
             self._count("reused_classifier_inputs", result.reused_inputs)
-            return self._result(frame, representation, objects)
+            return self._result(
+                frame, representation, objects, verified=verified,
+            )
         finally:
             representation.image.close()
 
@@ -401,7 +534,10 @@ class BurstWindow:
         representation = self._load(frame, frame.full_spec(), read, provider)
         try:
             self._count("detector_inputs")
-            detections = pipeline.detect_pixels(representation.image)
+            detections, low_confidence, low_detail = self._filter_detections(
+                representation.image, pipeline.detect_pixels(representation.image),
+                frame=frame, representation=representation,
+            )
             verified = verify_frame(
                 frame.frame_id, representation.image, detections,
                 is_preview=False, policy=self._verification,
@@ -409,6 +545,19 @@ class BurstWindow:
             partial_geometry = "invalid_geometry" in verified.reasons
             if partial_geometry and not verified.subjects:
                 raise AssetUnavailableError("invalid_geometry")
+            review_ids: dict[Detection, str] = {}
+            if frame.frame_id not in self._singletons:
+                tracked = self._review_tracker.advance(verified)
+                if not tracked.requires_independent:
+                    review_ids = {
+                        assignment.observation.detection: (
+                            f"{self._prefix}:review:{assignment.track_id}"
+                        )
+                        for assignment in tracked.assignments
+                        if assignment.observation.reusable
+                    }
+            else:
+                self._review_tracker.break_sequence()
             objects = []
             for index, observation in enumerate(verified.subjects):
                 predictions = self._classify(pipeline, representation, frame, observation.detection)
@@ -426,10 +575,17 @@ class BurstWindow:
                         or confident_taxon(predictions, self._evidence) is None
                     ),
                 )
-                objects.append(self._object(
+                obj = self._object(
                     item, independent=True, geometry_clipped=observation.geometry_clipped,
-                ))
-            return self._result(frame, representation, tuple(objects), reason)
+                )
+                if review_id := review_ids.get(observation.detection):
+                    obj = obj.model_copy(update={"review_track_id": review_id})
+                objects.append(obj)
+            return self._result(
+                frame, representation, tuple(objects), reason, verified=verified,
+                suppressed_low_confidence=low_confidence,
+                suppressed_low_detail=low_detail,
+            )
         finally:
             representation.image.close()
 
@@ -469,6 +625,7 @@ class BurstWindow:
             if self._pending_full is None:
                 if frame.frame_id in self._group_starts:
                     self._break()
+                    self._review_tracker.break_sequence()
                     self._preview_fallback_streak = 0
                 reason = self._preview_failures.get(frame.frame_id)
                 if reason is None and frame.frame_id in self._singletons:
@@ -484,6 +641,7 @@ class BurstWindow:
                             outcome = self._preview(frame, spec, read, provider, pipeline)
                             if isinstance(outcome, BatchFrameResult):
                                 self._results.append(outcome)
+                                self._review_tracker.break_sequence()
                                 self._preview_fallback_streak = 0
                                 continue
                             reason = outcome
@@ -501,6 +659,9 @@ class BurstWindow:
             try:
                 result = self._full(frame, self._pending_full, read, provider, pipeline)
             except Exception as exc:
+                self._review_tracker.break_sequence()
+                if self._review_regions is not None:
+                    self._review_regions.break_sequence()
                 result = self._failed(frame, exc, self._pending_full)
             self._results.append(result)
             self._pending_full = None

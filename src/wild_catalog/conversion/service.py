@@ -32,10 +32,15 @@ class ImageConversionService:
         original_filename: str,
         gps_coordinates_override: GpsCoordinates | None = None,
         captured_at_override: datetime | None = None,
+        *,
+        read_source_metadata: bool = True,
     ) -> ConvertedImage:
         file_bytes = self._read_upload_bytes(image_file)
         detected_format = sniff_image_format(file_bytes, original_filename)
-        metadata = extract_metadata_from_bytes(file_bytes)
+        metadata = (
+            extract_metadata_from_bytes(file_bytes) if read_source_metadata
+            else ExtractedMetadata()
+        )
         converter = build_format_sniffer_chain().handle(
             file_bytes,
             original_filename,

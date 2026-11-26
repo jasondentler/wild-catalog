@@ -640,9 +640,13 @@ Example manifest:
 
 Set execution_mode to burst. For each frame, declare a preview representation
 (e.g. a camera-embedded JPEG extracted locally without RAW demosaic) and a full
-representation (the original RAW or a matching edited rendition). Supply camera,
-session and precise capture metadata, and either gps coordinates or gps_absent=true
-when absence is known. Unknown GPS falls back to the full asset's EXIF metadata.
+representation (the original RAW or a matching edited rendition). Supply the
+client's session identifier, precise capture metadata, and GPS coordinates or
+gps_absent=true when absence is known. Camera identity is optional; a change in
+supplied camera IDs splits the group. Both batch execution modes use the metadata
+in the manifest, not source EXIF, for identification and grouping. Unknown GPS
+remains unknown and triggers full-quality fallback in burst mode. Pixel decoders
+may still interpret orientation metadata to render the image correctly.
 The preview must represent the declared source/develop identity; the server
 cannot independently verify that a client supplied an authentic matching preview.
 
@@ -664,6 +668,35 @@ review_required, geometry_clipped and any conflict_evidence_frame_ids. Minor
 preview rounding overflow (up to two pixels) is clipped; larger overflow
 requires full-quality analysis. Clipping never establishes a cross-image transform. Direct conflicting
 observations can flag previously emitted members of a track for review.
+The optional review_track_id identifies a geometry- and appearance-verified
+subject independently of the predicted taxon, including consecutive RAW
+fallbacks. It is scoped to a window and a consistent representation type;
+missing observations, ambiguous associations and group boundaries break it.
+It permits explicit human identification or rejection of the track, not
+automatic classification reuse. RAW fallback predictions remain direct.
+
+For review-image batches only, review_group_id additionally identifies related
+image regions across processing windows. This is a human-review candidate, not
+a claim of verified animal identity. Low-confidence and overlapping detector
+boxes are retained; they can be reviewed together, including duplicate boxes
+within one frame. Scene, sequence, adjacent capture gaps (3 seconds), and encounter span
+(120 seconds) still limit grouping. Compatible preview/full renditions may
+share a candidate region when aspect ratio and develop identity agree; each
+crop retains its original coordinate space. Region candidates expire after
+three frame intervals without a match. Grouping itself never changes
+classifier inputs, predictions, or geometry. Frame results expose
+review_group_boundary and detector confidence for diagnostics.
+
+Optional burst_min_detection_confidence and burst_min_crop_detail fields
+default to zero (disabled). The detail score measures local spatial gradients
+after downsampling and smoothing, not a probability of animal presence.
+A rejected preview candidate requests full-quality reanalysis before any
+definitive filtering. Invalid or unscorable crop geometry is not rejected by
+the detail filter. Full-quality results count suppressed_low_confidence and
+suppressed_low_detail separately (confidence is evaluated first), and
+suppressed_detections is their sum. A fully filtered frame has no_detection,
+not a confirmed negative identification. Both thresholds can reduce recall
+and are experimental. Independent and single-image behavior is unchanged.
 
 Burst operation_counts report cumulative unique accepted upload bytes, preview
 and full decode attempts (including reduced_preview_decodes as a subset of

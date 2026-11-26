@@ -6,6 +6,7 @@ from PIL import Image, ImageDraw
 
 from wild_catalog.burst.evidence import EvidencePolicy
 from wild_catalog.burst.pipeline import BurstWindow
+from wild_catalog.burst.review_regions import ReviewRegions
 from wild_catalog.conversion.preview import PreviewUnavailableError
 from wild_catalog.conversion.representations import ImageRepresentation, RepresentationProvider
 from wild_catalog.core.settings import Settings
@@ -184,7 +185,7 @@ def test_unavailable_preview_and_full_result_in_explicit_failure():
     assert completed.metrics.detector_inputs == 1
 
 
-def test_unknown_gps_requires_full_metadata_and_does_not_request_preview():
+def test_unknown_gps_uses_full_asset_without_reading_source_metadata():
     frames = [frame(0, gps_absent=False)]
     assets, provider, pipeline = Assets(frames), Provider(), Pipeline()
     window = BurstWindow(frames)
@@ -195,7 +196,7 @@ def test_unknown_gps_requires_full_metadata_and_does_not_request_preview():
     result = advance(window, assets, provider, pipeline)
     assert result.completed
     assert result.results[0].fallback_reason == "gps_context_unknown"
-    assert pipeline.classify_calls[0][1] == GpsCoordinates(12, 34)
+    assert pipeline.classify_calls[0][1] is None
     assert result.metrics.preview_decode_attempts == 0
 
 
@@ -413,3 +414,158 @@ def test_gps_change_reuses_only_equivalent_range_prior(same_prior):
     assert pipeline.snapshots == (
         [frozenset({42})] if same_prior else [frozenset({42}), frozenset({43})]
     )
+
+
+def test_uncertain_raw_fallback_tracks_subject_without_reusing_predictions():
+    frames = [frame(i) for i in range(4)]
+    assets, provider, pipeline = Assets(frames), Provider(), Pipeline([None] * 6)
+    for item in frames:
+        assets.data[(item.frame_id, "full")] = b"bird"
+    result = advance(BurstWindow(frames), assets, provider, pipeline)
+    assert result.completed
+    objects = [item.objects[0] for item in result.results]
+    assert len({item.review_track_id for item in objects}) == 1
+    assert objects[0].review_track_id is not None
+    assert len({item.track_id for item in objects}) == 4
+    assert all(item.review_required for item in objects)
+    assert all(item.identification_provenance == "direct" for item in objects)
+    assert result.metrics.reused_classifier_inputs == 0
+
+
+def test_conflicting_preview_taxa_keep_review_only_subject_identity():
+    frames = [frame(i) for i in range(3)]
+    assets, provider, pipeline = Assets(frames), Provider(), Pipeline([42, 43])
+    result = advance(
+        BurstWindow(frames, evidence=EvidencePolicy(max_reused_frames=1)),
+        assets, provider, pipeline,
+    )
+    objects = [item.objects[0] for item in result.results]
+    assert all(item.review_required for item in objects)
+    assert objects[0].review_track_id is not None
+    assert len({item.review_track_id for item in objects}) == 1
+
+
+def test_raw_review_tracks_do_not_bridge_missing_subjects():
+    frames = [frame(i) for i in range(4)]
+    assets, provider, pipeline = Assets(frames), Provider(), Pipeline([None] * 5)
+    for item in frames:
+        assets.data[(item.frame_id, "full")] = b"bird"
+    assets.data[("f2", "full")] = b"empty"
+    result = advance(BurstWindow(frames), assets, provider, pipeline)
+    assert result.completed
+    assert result.results[2].status == "no_detection"
+    first = result.results[0].objects[0].review_track_id
+    assert first is not None
+    assert result.results[1].objects[0].review_track_id == first
+    assert result.results[3].objects[0].review_track_id != first
+
+
+def test_review_regions_continue_across_processing_windows():
+    frames = [frame(i) for i in range(6)]
+    assets, provider, pipeline = Assets(frames), Provider(), Pipeline()
+    regions = ReviewRegions()
+    first = advance(
+        BurstWindow(frames[:3], review_regions=regions), assets, provider, pipeline,
+    )
+    second = advance(
+        BurstWindow(frames[3:], review_regions=regions), assets, provider, pipeline,
+    )
+    objects = [row.objects[0] for row in first.results + second.results]
+    assert objects[0].review_group_id is not None
+    assert len({obj.review_group_id for obj in objects}) == 1
+    assert len({obj.track_id for obj in objects}) == 2
+    assert first.metrics.classifier_inputs == second.metrics.classifier_inputs == 1
+
+
+def test_filters_low_confidence_and_blurred_full_quality_crops(monkeypatch):
+    class MixedPipeline(Pipeline):
+        def detect_pixels(self, image):
+            return [BIRD, Detection(NEW.box, 0.4, 0),
+                    Detection(BoundingBox(300, 300, 450, 450), 0.91, 0)]
+
+    monkeypatch.setattr(
+        "wild_catalog.burst.pipeline.crop_detail",
+        lambda image, box: 0.08 if box == BIRD.box else 0.03,
+    )
+    frames = [frame(0)]
+    assets, provider, pipeline = Assets(frames), Provider(), MixedPipeline()
+    assets.data[("f0", "full")] = b"bird"
+    result = advance(
+        BurstWindow(frames, min_detection_confidence=0.6, min_crop_detail=0.05),
+        assets, provider, pipeline,
+    )
+    row = result.results[0]
+    assert row.status == "identified"
+    assert len(row.objects) == 1
+    assert row.objects[0].detection_confidence == 0.95
+    assert row.suppressed_detections == 2
+    assert row.suppressed_low_confidence == row.suppressed_low_detail == 1
+    assert result.metrics.classifier_inputs == 1
+
+
+def test_preview_filter_requires_full_recheck_even_with_a_sharp_subject(monkeypatch):
+    class MixedPipeline(Pipeline):
+        def detect_pixels(self, image):
+            return [BIRD, NEW]
+
+    monkeypatch.setattr(
+        "wild_catalog.burst.pipeline.crop_detail",
+        lambda image, box: 0.02 if image.info["fixture"] == b"preview"
+        and box == NEW.box else 0.1,
+    )
+    frames = [frame(0), frame(1)]
+    assets, provider, pipeline = Assets(frames, b"preview"), Provider(), MixedPipeline()
+    for item in frames:
+        assets.data[(item.frame_id, "full")] = b"new"
+    result = advance(
+        BurstWindow(frames, min_crop_detail=0.05), assets, provider, pipeline,
+    )
+    assert result.completed
+    assert all(len(row.objects) == 2 for row in result.results)
+    assert all(row.suppressed_detections == 0 for row in result.results)
+    assert all(row.fallback_reason == "preview_detection_filter" for row in result.results)
+    assert result.metrics.full_decode_attempts == 2
+
+
+def test_all_filtered_detections_leave_no_detection_not_a_negative_identification(monkeypatch):
+    monkeypatch.setattr("wild_catalog.burst.pipeline.crop_detail", lambda image, box: 0.01)
+    frames = [frame(0)]
+    assets, provider, pipeline = Assets(frames), Provider(), Pipeline()
+    assets.data[("f0", "full")] = b"bird"
+    result = advance(
+        BurstWindow(frames, min_crop_detail=0.05), assets, provider, pipeline,
+    )
+    assert result.results[0].status == "no_detection"
+    assert result.results[0].objects == ()
+    assert result.results[0].suppressed_low_detail == 1
+    assert result.metrics.classifier_inputs == 0
+
+
+def test_archive_scores_detections_even_when_filters_disabled(monkeypatch):
+    monkeypatch.setattr("wild_catalog.burst.pipeline.crop_detail", lambda image, box: 0.01)
+    frames = [frame(0)]
+    assets, provider, pipeline = Assets(frames), Provider(), Pipeline()
+    assets.data[("f0", "full")] = b"bird"
+    evidence = []
+    result = advance(
+        BurstWindow(frames, evidence_sink=lambda entry, image: evidence.append(entry)),
+        assets, provider, pipeline,
+    )
+    assert result.results[0].suppressed_detections == 0
+    candidate = evidence[0]["detections"][0]
+    assert candidate["crop_detail"] == 0.01
+    assert candidate["confidence_failed"] is False
+    assert candidate["detail_failed"] is False
+    assert evidence[1]["kind"] == "classification"
+
+
+def test_unscored_crop_is_retained(monkeypatch):
+    monkeypatch.setattr("wild_catalog.burst.pipeline.crop_detail", lambda image, box: None)
+    frames = [frame(0)]
+    assets, provider, pipeline = Assets(frames), Provider(), Pipeline()
+    assets.data[("f0", "full")] = b"bird"
+    result = advance(
+        BurstWindow(frames, min_crop_detail=0.05), assets, provider, pipeline,
+    )
+    assert result.results[0].status == "identified"
+    assert result.results[0].suppressed_detections == 0

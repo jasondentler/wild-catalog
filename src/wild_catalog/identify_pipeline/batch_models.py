@@ -96,11 +96,21 @@ class FrameSpec(BatchModel):
 class BatchManifest(BatchModel):
     schema_version: Literal[1] = 1
     include_review_images: bool = False
+    include_review_groups: bool = False
+    compact_progress: bool = False
+    archive_evidence: bool = False
+    archive_run_id: Identifier | None = None
     execution_mode: Literal["independent", "burst"] = "independent"
+    burst_min_detection_confidence: float = Field(default=0.0, ge=0, le=1)
+    burst_min_crop_detail: float = Field(default=0.0, ge=0, le=1)
     frames: tuple[FrameSpec, ...] = Field(min_length=1, max_length=MAX_BATCH_FRAMES)
 
     @model_validator(mode="after")
     def check_frame_ids(self) -> Self:
+        if self.execution_mode != "burst" and (
+            self.burst_min_detection_confidence != 0 or self.burst_min_crop_detail != 0
+        ):
+            raise ValueError("Detection filters require burst mode")
         if len({item.frame_id for item in self.frames}) != len(self.frames):
             raise ValueError("Frame IDs must be unique")
         return self
@@ -142,6 +152,9 @@ class BatchObject(BatchModel):
     geometry_clipped: bool = False
     identification_provenance: Literal["direct", "propagated"] = "direct"
     track_id: str | None = None
+    review_track_id: str | None = None
+    review_group_id: str | None = None
+    detection_confidence: float | None = None
     evidence_frame_ids: tuple[str, ...] = ()
     conflict_evidence_frame_ids: tuple[str, ...] = ()
     review_required: bool = False
@@ -157,6 +170,10 @@ class BatchFrameResult(BatchModel):
     objects: tuple[BatchObject, ...] = ()
     error_code: str | None = None
     fallback_reason: str | None = None
+    suppressed_detections: int = 0
+    suppressed_low_confidence: int = 0
+    suppressed_low_detail: int = 0
+    review_group_boundary: str | None = None
 
 
 class BatchOperationCounts(BatchModel):
@@ -176,4 +193,5 @@ class BatchProgress(BatchModel):
     requested: tuple[AssetRequest, ...] = ()
     results: tuple[BatchFrameResult, ...] = ()
     provisional_frame_ids: tuple[str, ...] = ()
+    finalized_frame_count: int | None = Field(default=None, ge=0)
     operation_counts: BatchOperationCounts | None = None

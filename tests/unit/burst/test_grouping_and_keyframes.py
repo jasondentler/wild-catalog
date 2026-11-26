@@ -150,3 +150,13 @@ def test_empty_duplicate_and_invalid_policies():
         GroupingPolicy(max_gap_seconds=0)
     with pytest.raises(ValueError):
         KeyframePolicy(max_initial_frames=0)
+
+
+def test_optional_camera_id_still_requires_session_and_visual_continuity():
+    frames = [frame(i, camera_id=None) for i in range(3)]
+    assert group_frames(frames, previews(frames))[0].frame_ids == ("f0", "f1", "f2")
+    images = previews(frames)
+    images["f2"] = features("white")
+    assert group_frames(frames, images)[1].start_reason == "scene_change"
+    frames[2] = frame(2, camera_id="known")
+    assert group_frames(frames, previews(frames))[1].start_reason == "camera_or_session_change"

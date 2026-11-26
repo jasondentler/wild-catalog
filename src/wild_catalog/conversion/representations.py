@@ -37,6 +37,7 @@ class ImageAsset:
     filename: str
     content: bytes
     develop_id: str | None = None
+    read_source_metadata: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,6 +158,7 @@ class RepresentationProvider:
     def _decode(self, asset: ImageAsset, kind: RepresentationKind) -> ImageRepresentation:
         converted = self._conversion.process_and_extract_metadata(
             BytesIO(asset.content), original_filename=asset.filename,
+            read_source_metadata=asset.read_source_metadata,
         )
         return self._representation(
             asset, converted.image, kind, getattr(converted, "gps_coordinates", None),

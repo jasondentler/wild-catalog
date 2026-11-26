@@ -3,6 +3,8 @@
 import hashlib
 import logging
 
+from wild_catalog.burst.crop_quality import crop_detail
+from wild_catalog.burst.pipeline import DetectionEvidenceSink
 from wild_catalog.conversion.preview import PreviewUnavailableError
 from wild_catalog.conversion.representations import ImageAsset, RepresentationProvider
 from wild_catalog.core.errors import WildCatalogError
@@ -23,10 +25,12 @@ class IndependentBatchPipeline:
     def __init__(
         self, pipeline: IdentifyPipeline, provider: RepresentationProvider,
         review_sink: ReviewImageSink | None = None,
+        evidence_sink: DetectionEvidenceSink | None = None,
     ) -> None:
         self._pipeline = pipeline
         self._provider = provider
         self._review_sink = review_sink
+        self._evidence_sink = evidence_sink
 
     def process_frame(self, frame: FrameSpec, content: bytes) -> BatchFrameResult:
         spec = frame.full_spec()
@@ -41,6 +45,7 @@ class IndependentBatchPipeline:
             filename=spec.filename,
             content=content,
             develop_id=frame.develop_id,
+            read_source_metadata=False,
         )
         representation = None
         objects = ()
@@ -53,11 +58,50 @@ class IndependentBatchPipeline:
             gps = (
                 GpsCoordinates(latitude=frame.gps.latitude, longitude=frame.gps.longitude)
                 if frame.gps is not None
-                else (None if frame.gps_absent else representation.gps_coordinates)
+                else None
             )
-            objects = self._pipeline.identify_pixels(
-                representation.image, gps, common_name_language=frame.common_name_language,
-            )
+            if self._evidence_sink is None:
+                objects = self._pipeline.identify_pixels(
+                    representation.image, gps, common_name_language=frame.common_name_language,
+                )
+            else:
+                detections = self._pipeline.detect_pixels(representation.image)
+                evidence = []
+                for detection in detections:
+                    box = detection.box
+                    valid = 0 <= box.xmin < box.xmax <= width and 0 <= box.ymin < box.ymax <= height
+                    evidence.append({
+                        "bounding_box": [box.xmin, box.ymin, box.xmax, box.ymax],
+                        "class_id": detection.class_id,
+                        "label": detection.label,
+                        "confidence": detection.confidence,
+                        "crop_detail": crop_detail(representation.image, box),
+                        "valid_geometry": valid,
+                        "confidence_failed": False,
+                        "detail_failed": False,
+                        "disposition": "retained",
+                    })
+                self._evidence_sink({
+                    "kind": "detection", "frame_id": frame.frame_id,
+                    "coordinate_space": representation.coordinate_space,
+                    "width": width, "height": height, "detections": evidence,
+                }, representation.image)
+                for detection in detections:
+                    obj = self._pipeline.classify_detection(
+                        representation.image, detection, gps,
+                        common_name_language=frame.common_name_language,
+                    )
+                    objects += (obj,)
+                    box = detection.box
+                    self._evidence_sink({
+                        "kind": "classification", "frame_id": frame.frame_id,
+                        "coordinate_space": representation.coordinate_space,
+                        "bounding_box": [box.xmin, box.ymin, box.xmax, box.ymax],
+                        "predictions": [
+                            TaxonHypothesis.from_prediction(item).model_dump(mode="json")
+                            for item in obj.predictions
+                        ],
+                    }, representation.image)
             results = tuple(
                 BatchObject(
                     bounding_box=(
