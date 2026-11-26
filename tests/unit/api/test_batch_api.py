@@ -1,5 +1,7 @@
 import hashlib
 import json
+import secrets
+import struct
 from collections import namedtuple
 from io import BytesIO
 from pathlib import Path
@@ -12,6 +14,12 @@ from wild_catalog.api.app import app
 from wild_catalog.api.batch_routes import get_batch_store
 from wild_catalog.api.batch_sessions import BatchLimits, BatchStore
 from wild_catalog.api.dependencies import get_identify_pipeline, get_settings
+from wild_catalog.api.local_files import (
+    LocalFileRoot,
+    LocalFileUnavailableError,
+    sampled_sha256,
+    supported,
+)
 from wild_catalog.core.settings import Settings
 from wild_catalog.core.types import BoundingBox, Detection, GpsCoordinates
 from wild_catalog.identify_pipeline.identified_object import IdentifiedObject
@@ -597,3 +605,326 @@ def test_batch_uses_manifest_metadata_without_reading_source_exif(batch_client, 
     assert [item["status"] for item in final["results"]] == ["identified", "identified"]
     assert pipeline.calls[0][1] == GpsCoordinates(12, 34)
     assert pipeline.calls[1][1] is None
+
+
+LOCAL_KEY = "a" * 64
+requires_local = pytest.mark.skipif(not supported(), reason="Safe filesystem opens unavailable")
+
+
+def enable_local(client, base, headers, tmp_path, monkeypatch):
+    monkeypatch.setitem(
+        app.dependency_overrides, get_settings,
+        lambda: Settings(
+            local_roots_json=json.dumps({"photos": str(tmp_path)}),
+            local_transport_token=LOCAL_KEY,
+            response_archive_dir=tmp_path / "archive",
+        ),
+    )
+    auth = {**headers, "X-Local-Transport-Token": LOCAL_KEY}
+    challenge = secrets.token_hex(16)
+    nonce = secrets.token_bytes(32)
+    probe = tmp_path / f".wildcatalog-probe-{challenge}"
+    probe.write_bytes(nonce)
+    try:
+        response = client.post(base + "/local/probe", headers=auth, json={
+            "root_id": "photos", "challenge_id": challenge,
+        })
+        assert response.status_code == 200
+        assert response.json()["sha256"] == hashlib.sha256(nonce).hexdigest()
+    finally:
+        probe.unlink()
+    return auth
+
+
+def local_put(client, base, headers, frame_id, data, path, representation="original", **overrides):
+    body = {
+        "root_id": "photos", "relative_path": path,
+        "byte_count": len(data), "sample_sha256": sampled_sha256(data),
+    }
+    body.update(overrides)
+    return client.post(
+        f"{base}/frames/{frame_id}/representations/{representation}/local",
+        headers=headers, json=body,
+    )
+
+
+@requires_local
+def test_local_and_upload_equivalence_and_source_preservation(batch_client, tmp_path, monkeypatch):
+    client, pipeline, store = batch_client
+    data = jpeg()
+    original = tmp_path / "photo.jpg"
+    original.write_bytes(data)
+    base, headers, _ = create(client, [frame("a", data), frame("b", data)])
+    auth = enable_local(client, base, headers, tmp_path, monkeypatch)
+    assert local_put(client, base, headers, "a", data, original.name).status_code == 404
+    assert local_put(client, base, auth, "a", data, "../photo.jpg").status_code == 404
+    assert local_put(client, base, auth, "a", data, original.name,
+                     sample_sha256="0" * 64).status_code == 404
+    assert local_put(client, base, auth, "a", data, original.name,
+                     byte_count=len(data) + 1).status_code == 404
+    assert local_put(client, base, auth, "a", data, original.name).status_code == 200
+    assert local_put(client, base, auth, "a", data, original.name).status_code == 200
+    session = next(iter(store._sessions.values()))
+    assert not list(Path(session.directory.name).iterdir())
+    assert put(client, base, headers, "b", data).status_code == 200
+    results = advance(client, base, headers)["results"]
+    assert results[0]["status"] == "identified"
+    assert {**results[0], "frame_id": "b"} == results[1]
+    assert len(pipeline.calls) == 2
+    assert session.received_bytes == len(data)
+    assert session.local_bytes == len(data)
+    assert not session.local_assets
+    assert not list(Path(session.directory.name).iterdir())
+    assert client.delete(base, headers=headers).status_code == 204
+    assert original.read_bytes() == data
+
+
+@requires_local
+def test_local_file_disappears_then_upload_succeeds(batch_client, tmp_path, monkeypatch):
+    client, pipeline, store = batch_client
+    data = jpeg()
+    original = tmp_path / "photo.jpg"
+    original.write_bytes(data)
+    base, headers, _ = create(client, [frame("a", data)])
+    auth = enable_local(client, base, headers, tmp_path, monkeypatch)
+    assert local_put(client, base, auth, "a", data, original.name).status_code == 200
+    original.unlink()
+    pending = advance(client, base, headers)
+    assert pending["status"] == "need_input"
+    assert pending["requested"] == [
+        {"frame_id": "a", "representation_id": "original", "role": "full"},
+    ]
+    assert not pipeline.calls
+    assert advance(client, base, headers) == pending
+    original.write_bytes(data)
+    assert local_put(client, base, auth, "a", data, original.name).status_code == 409
+    assert put(client, base, headers, "a", data).status_code == 200
+    assert advance(client, base, headers)["status"] == "completed"
+    assert len(pipeline.calls) == 1
+    session = next(iter(store._sessions.values()))
+    assert session.local_bytes == 0
+    assert session.received_bytes == len(data)
+
+
+@requires_local
+def test_local_preview_retry_after_planning(burst_client, tmp_path, monkeypatch):
+    client, pipeline, store = burst_client
+    data = burst_jpeg()
+    original = tmp_path / "preview.jpg"
+    original.write_bytes(data)
+    base, headers, _ = create(
+        client, [burst_frame(0), burst_frame(1)], execution_mode="burst",
+    )
+    auth = enable_local(client, base, headers, tmp_path, monkeypatch)
+    assert put(client, base, headers, "f0", data, "preview").status_code == 200
+    assert local_put(
+        client, base, auth, "f1", data, original.name, "preview",
+    ).status_code == 200
+    real_read = LocalFileRoot.read
+    reads = 0
+
+    def fail_second_read(root, reference):
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            raise LocalFileUnavailableError()
+        return real_read(root, reference)
+
+    monkeypatch.setattr(LocalFileRoot, "read", fail_second_read)
+    pending = advance(client, base, headers)
+    assert pending["requested"] == [
+        {"frame_id": "f1", "representation_id": "preview", "role": "preview"},
+    ]
+    assert pending["provisional_frame_ids"] == ["f0"]
+    assert pipeline.detector_inputs == 1
+    assert advance(client, base, headers) == pending
+    assert put(client, base, headers, "f1", b"different", "preview").status_code == 409
+    assert put(client, base, headers, "f1", data, "preview").status_code == 200
+    result = advance(client, base, headers)
+    assert result["status"] == "completed"
+    assert pipeline.detector_inputs == 2
+    assert result["operation_counts"]["received_bytes"] == len(data) * 2
+    assert all(item["status"] == "identified" for item in result["results"])
+    session = next(iter(store._sessions.values()))
+    assert not session.local_assets
+    assert original.read_bytes() == data
+
+
+@requires_local
+def test_local_burst_preview_only_no_uploads(burst_client, tmp_path, monkeypatch):
+    client, pipeline, store = burst_client
+    data = burst_jpeg()
+    original = tmp_path / "preview.jpg"
+    original.write_bytes(data)
+    base, headers, _ = create(
+        client, [burst_frame(0), burst_frame(1)], execution_mode="burst",
+    )
+    auth = enable_local(client, base, headers, tmp_path, monkeypatch)
+    for index in range(2):
+        assert local_put(
+            client, base, auth, f"f{index}", data, original.name, "preview",
+        ).status_code == 200
+    final = advance(client, base, headers)
+    assert final["status"] == "completed"
+    assert final["operation_counts"]["received_bytes"] == 0
+    assert final["operation_counts"]["classifier_inputs"] == 1
+    assert pipeline.detector_inputs == 2
+    session = next(iter(store._sessions.values()))
+    assert len(session.local_receipts) == 2
+    assert not list(Path(session.directory.name).iterdir())
+    assert client.delete(base, headers=headers).status_code == 204
+    assert original.read_bytes() == data
+
+
+@requires_local
+def test_http_replaces_local_registration_after_lost_response(batch_client, tmp_path, monkeypatch):
+    client, _, store = batch_client
+    data = jpeg()
+    original = tmp_path / "photo.jpg"
+    original.write_bytes(data)
+    base, headers, _ = create(client, [frame("a")])
+    auth = enable_local(client, base, headers, tmp_path, monkeypatch)
+    assert local_put(client, base, auth, "a", data, original.name).status_code == 200
+    assert put(client, base, headers, "a", b"different").status_code == 409
+    session = next(iter(store._sessions.values()))
+    assert session.local_bytes == len(data)
+    assert put(client, base, headers, "a", data).status_code == 200
+    assert session.local_bytes == 0
+    assert session.received_bytes == len(data)
+    assert advance(client, base, headers)["status"] == "completed"
+    assert original.read_bytes() == data
+
+
+def sony_raw(preview):
+    tags = ((0x100, 800), (0x101, 800), (0x103, 7), (0x112, 1),
+            (0x201, 86), (0x202, len(preview)))
+    return (
+        b"II" + struct.pack("<HIH", 42, 8, 6)
+        + b"".join(struct.pack("<HHII", tag, 4, 1, value) for tag, value in tags)
+        + b"\0" * 4 + preview + b"x" * 100000
+    )
+
+
+@requires_local
+@pytest.mark.parametrize("replace", [False, True])
+def test_local_embedded_previews_use_no_raw_reads_or_staging(
+    burst_client, tmp_path, monkeypatch, replace,
+):
+    client, _, store = burst_client
+    preview = burst_jpeg()
+    raw = sony_raw(preview)
+    frames = [burst_frame(i) for i in range(2)]
+    for item in frames:
+        item["representations"][1].update(filename="source.ARW", byte_count=len(raw))
+    original = tmp_path / "source.ARW"
+    original.write_bytes(raw)
+    base, headers, _ = create(client, frames, execution_mode="burst")
+    auth = enable_local(client, base, headers, tmp_path, monkeypatch)
+
+    def forbid_raw_read(*_args):
+        raise AssertionError("preview must not read the entire RAW")
+
+    monkeypatch.setattr(LocalFileRoot, "read", forbid_raw_read)
+    for index in range(2):
+        response = local_put(
+            client, base, auth, f"f{index}", raw, original.name,
+            "preview", embedded_preview=True,
+        )
+        assert response.status_code == 200, response.text
+    session = next(iter(store._sessions.values()))
+    assert not list(Path(session.directory.name).iterdir())
+    if replace:
+        assert put(client, base, headers, "f0", b"different", "preview").status_code == 409
+        assert put(client, base, headers, "f0", preview, "preview").status_code == 200
+    result = advance(client, base, headers)
+    assert result["status"] == "completed"
+    assert result["operation_counts"]["received_bytes"] == (len(preview) if replace else 0)
+    assert result["operation_counts"]["full_decode_attempts"] == 0
+    assert all(item["status"] == "identified" for item in result["results"])
+    assert all(item["coordinate_space"] == "preview:supplied_preview"
+               for item in result["results"])
+    assert not list(Path(session.directory.name).iterdir())
+    assert original.read_bytes() == raw
+
+
+@requires_local
+def test_invalid_local_embedded_preview_falls_back_to_upload(burst_client, tmp_path, monkeypatch):
+    client, _, _ = burst_client
+    data = b"not a valid RAW file"
+    original = tmp_path / "source.ARW"
+    original.write_bytes(data)
+    frames = [burst_frame(i) for i in range(2)]
+    for item in frames:
+        item["representations"][1].update(filename=original.name, byte_count=len(data))
+    base, headers, _ = create(client, frames, execution_mode="burst")
+    auth = enable_local(client, base, headers, tmp_path, monkeypatch)
+    for index in range(2):
+        assert local_put(
+            client, base, auth, f"f{index}", data, original.name,
+            "preview", embedded_preview=True,
+        ).status_code == 404
+        assert put(client, base, headers, f"f{index}", burst_jpeg(), "preview").status_code == 200
+    assert advance(client, base, headers)["status"] == "completed"
+
+
+def with_render(frame_spec):
+    frame_spec["representations"].append({
+        "representation_id": "lightroom-render", "role": "rendered",
+        "filename": "lightroom-render.jpg",
+    })
+    return frame_spec
+
+
+def test_independent_decode_failure_requests_lightroom_render(batch_client):
+    client, pipeline, _ = batch_client
+    base, headers, _ = create(client, [with_render(frame("a")), with_render(frame("b"))])
+    assert put(client, base, headers, "a", jpeg()).status_code == 200
+    assert put(client, base, headers, "b", b"unsupported source").status_code == 200
+    pending = advance(client, base, headers)
+    assert pending["requested"] == [{
+        "frame_id": "b", "representation_id": "lightroom-render", "role": "rendered",
+    }]
+    assert [item["frame_id"] for item in pending["results"]] == ["a"]
+    assert len(pipeline.calls) == 1
+    assert advance(client, base, headers) == pending
+    assert put(client, base, headers, "b", jpeg(), "lightroom-render").status_code == 200
+    final = advance(client, base, headers)
+    assert final["status"] == "completed"
+    assert final["results"][1]["coordinate_space"] == "lightroom-render:full_quality"
+    assert final["results"][1]["fallback_reason"] == "lightroom_render"
+    assert len(pipeline.calls) == 2
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_burst_decode_failure_requests_lightroom_render(burst_client, available):
+    client, pipeline, _ = burst_client
+    item = with_render(burst_frame(0))
+    base, headers, _ = create(client, [item], execution_mode="burst")
+    assert put(client, base, headers, "f0", burst_jpeg(), "preview").status_code == 200
+    pending = advance(client, base, headers)
+    assert pending["requested"][0]["role"] == "full"
+    assert put(client, base, headers, "f0", b"unsupported source").status_code == 200
+    pending = advance(client, base, headers)
+    assert pending["requested"] == [{
+        "frame_id": "f0", "representation_id": "lightroom-render", "role": "rendered",
+    }]
+    assert not pending["results"]
+    assert pipeline.detector_inputs == 0
+    if available:
+        assert put(
+            client, base, headers, "f0", burst_jpeg(), "lightroom-render",
+        ).status_code == 200
+    else:
+        assert client.post(
+            base + "/frames/f0/representations/lightroom-render/unavailable", headers=headers,
+        ).status_code == 200
+    final = advance(client, base, headers)
+    assert final["status"] == "completed"
+    result = final["results"][0]
+    assert result["fallback_reason"] == "lightroom_render"
+    if available:
+        assert result["coordinate_space"] == "lightroom-render:full_quality"
+        assert pipeline.detector_inputs == 1
+    else:
+        assert result["status"] == "failed"
+        assert pipeline.detector_inputs == 0

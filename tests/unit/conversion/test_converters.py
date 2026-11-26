@@ -41,9 +41,13 @@ def test_raw_converter_converts_to_rgb(monkeypatch: pytest.MonkeyPatch) -> None:
         def postprocess(self, use_camera_wb: bool):
             return np.array([[[255, 0, 0]]], dtype=np.uint8)
 
+    def read_buffer(stream):
+        assert stream.read() == b"raw-bytes"
+        return _RawContext()
+
     monkeypatch.setattr(
         "wild_catalog.conversion.converters.raw_converter.rawpy.imread",
-        lambda _: _RawContext(),
+        read_buffer,
     )
 
     image = RawConverter().convert(b"raw-bytes")

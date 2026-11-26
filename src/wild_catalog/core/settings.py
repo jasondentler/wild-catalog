@@ -1,5 +1,5 @@
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 MDV6_APACHE_RTDETR_E_URL = (
@@ -78,6 +78,8 @@ class Settings:
     ]
     response_archive_dir: Path = DEFAULTS["WILD_CATALOG_RESPONSE_ARCHIVE_DIR"]
     taxonomy_languages: tuple[str, ...] = DEFAULTS["WILD_CATALOG_LANGUAGES"]
+    local_roots_json: str = "{}"
+    local_transport_token: str = field(default="", repr=False)
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -121,6 +123,8 @@ class Settings:
                 "WILD_CATALOG_RESPONSE_ARCHIVE_DIR"
             ),
             taxonomy_languages=cls._get_csv_tuple_value("WILD_CATALOG_LANGUAGES"),
+            local_roots_json=os.getenv("WILD_CATALOG_LOCAL_ROOTS", "{}"),
+            local_transport_token=os.getenv("WILD_CATALOG_LOCAL_TOKEN", ""),
         )
 
     @staticmethod

@@ -15,7 +15,7 @@ MAX_BATCH_FRAMES = 256
 Identifier = Annotated[
     str, Field(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$"),
 ]
-AssetRole = Literal["preview", "full"]
+AssetRole = Literal["preview", "full", "rendered"]
 FrameStatus = Literal["identified", "no_detection", "uncertain", "failed"]
 
 
@@ -63,7 +63,7 @@ class FrameSpec(BatchModel):
     gps: BatchGPS | None = None
     gps_absent: bool = False
     common_name_language: str = Field(default="en-US", min_length=1, max_length=64)
-    representations: tuple[RepresentationSpec, ...] = Field(min_length=1, max_length=2)
+    representations: tuple[RepresentationSpec, ...] = Field(min_length=1, max_length=3)
 
     @field_validator("captured_at", mode="before")
     @classmethod
@@ -77,7 +77,14 @@ class FrameSpec(BatchModel):
         roles = [item.role for item in self.representations]
         ids = [item.representation_id for item in self.representations]
         if roles.count("full") != 1 or len(set(roles)) != len(roles):
-            raise ValueError("One full representation and at most one preview are required")
+            raise ValueError(
+                "One full representation and at most one of each fallback role required",
+            )
+        if any(
+            item.role == "rendered" and not item.filename.lower().endswith((".jpg", ".jpeg"))
+            for item in self.representations
+        ):
+            raise ValueError("Rendered fallback must be JPEG")
         if len(set(ids)) != len(ids):
             raise ValueError("Representation IDs must be unique within a frame")
         if self.gps is not None and self.gps_absent:
@@ -88,6 +95,9 @@ class FrameSpec(BatchModel):
 
     def preview_spec(self) -> RepresentationSpec | None:
         return next((item for item in self.representations if item.role == "preview"), None)
+
+    def rendered_spec(self) -> RepresentationSpec | None:
+        return next((item for item in self.representations if item.role == "rendered"), None)
 
     def full_spec(self) -> RepresentationSpec:
         return next(item for item in self.representations if item.role == "full")

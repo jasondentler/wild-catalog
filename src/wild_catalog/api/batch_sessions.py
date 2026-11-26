@@ -19,8 +19,16 @@ from time import monotonic
 
 from PIL import Image
 
-from wild_catalog.burst.pipeline import BurstMetrics, BurstWindow
+from wild_catalog.api.local_files import (
+    LocalFileReference,
+    LocalFileRoot,
+    LocalFileUnavailableError,
+    sampled_sha256,
+)
+from wild_catalog.api.local_tickets import LocalTickets
+from wild_catalog.burst.pipeline import AssetRetryRequiredError, BurstMetrics, BurstWindow
 from wild_catalog.burst.review_regions import ReviewRegions
+from wild_catalog.conversion.format_sniffing import RAW_EXTENSIONS
 from wild_catalog.conversion.representations import RepresentationProvider
 from wild_catalog.core.errors import BadRequestError, PayloadTooLargeError, WildCatalogError
 from wild_catalog.identify_pipeline.batch_models import (
@@ -90,6 +98,26 @@ class StoredAsset:
     digest: str
 
 
+@dataclass(frozen=True, slots=True)
+class LocalAsset:
+    root_id: str
+    root: LocalFileRoot
+    reference: LocalFileReference
+    sample_sha256: str
+    embedded_preview: bool = False
+    preview_size: int = 0
+
+    @property
+    def size(self) -> int:
+        return self.preview_size if self.embedded_preview else self.reference.identity.size
+
+
+@dataclass(frozen=True, slots=True)
+class LocalReceipt:
+    size: int
+    digest: str
+
+
 @dataclass(slots=True)
 class BatchSession:
     batch_id: str
@@ -112,6 +140,13 @@ class BatchSession:
     detection_evidence: list[dict[str, object]] = field(default_factory=list)
     evidence_crop_dir: Path | None = None
     final_evidence: dict[str, dict[str, object]] = field(default_factory=dict)
+    verified_local_roots: dict[str, LocalFileRoot] = field(default_factory=dict)
+    local_assets: dict[tuple[str, str], LocalAsset] = field(default_factory=dict)
+    local_receipts: dict[tuple[str, str], LocalReceipt] = field(default_factory=dict)
+    local_retries: dict[tuple[str, str], AssetRequest] = field(default_factory=dict)
+    local_bytes: int = 0
+    rendered_pending: set[str] = field(default_factory=set)
+    local_tickets: LocalTickets | None = None
 
     def check_storage(self, path: Path, required: int = 0) -> int:
         # Check the existing parent for an archive directory not yet created.
@@ -187,13 +222,42 @@ class BatchSession:
 
     def _ready(self, request: AssetRequest) -> bool:
         key = self._key(request)
-        return key in self.assets or key in self.unavailable
+        return key in self.assets or key in self.local_assets or key in self.unavailable
 
     def _read(self, request: AssetRequest) -> bytes | None:
-        asset = self.assets.get(self._key(request))
-        if asset is None:
+        key = self._key(request)
+        asset = self.assets.get(key)
+        if asset is not None:
+            return asset.path.read_bytes()
+        local = self.local_assets.get(key)
+        if local is None:
             return None
-        return asset.path.read_bytes()
+        try:
+            if self.verified_local_roots.get(local.root_id) is not local.root:
+                raise LocalFileUnavailableError()
+            if local.embedded_preview:
+                data = local.root.read_sony_preview(local.reference)
+            else:
+                data = local.root.read(local.reference)
+                if sampled_sha256(data) != local.sample_sha256:
+                    raise LocalFileUnavailableError()
+            digest = hashlib.sha256(data).hexdigest()
+            spec = self._spec(*key)
+            receipt = LocalReceipt(len(data), digest)
+            if (
+                (spec.sha256 is not None and digest != spec.sha256)
+                or (key in self.local_receipts and self.local_receipts[key] != receipt)
+            ):
+                raise LocalFileUnavailableError()
+            self.local_receipts[key] = receipt
+            return data
+        except LocalFileUnavailableError:
+            # Never treat a vanished local file as a missing wildlife detection.
+            # Ask for an HTTP replacement, including previews read after planning.
+            del self.local_assets[key]
+            self.local_bytes -= local.size
+            self.local_retries[key] = request
+            raise AssetRetryRequiredError() from None
 
     def _ensure_burst(self) -> None:
         if self.burst is None and self.window():
@@ -270,17 +334,23 @@ class BatchSession:
     def _requested(self) -> tuple[AssetRequest, ...]:
         if self.manifest.execution_mode == "burst":
             self._ensure_burst()
-            if self.burst is None:
-                return ()
-            return self.burst.progress().requested
-        return tuple(
-            AssetRequest(
-                frame_id=frame.frame_id,
-                representation_id=frame.full_spec().representation_id,
-                role="full",
+            requests = self.burst.progress().requested if self.burst else ()
+        else:
+            requests = tuple(
+                AssetRequest(
+                    frame_id=frame.frame_id,
+                    representation_id=spec.representation_id,
+                    role=spec.role,
+                )
+                for frame in self.window()
+                if (spec := (frame.rendered_spec() if frame.frame_id in self.rendered_pending
+                             else frame.full_spec())) is not None
             )
-            for frame in self.window()
-        )
+        combined = {self._key(request): request for request in requests}
+        for key, request in self.local_retries.items():
+            if not self._ready(request):
+                combined[key] = request
+        return tuple(combined.values())
 
     def progress(self) -> BatchProgress:
         requests = tuple(request for request in self._requested() if not self._ready(request))
@@ -314,7 +384,8 @@ class BatchSession:
     def _spec(self, frame_id: str, representation_id: str) -> RepresentationSpec:
         key = (frame_id, representation_id)
         if (
-            key not in self.assets and key not in self.unavailable
+            key not in self.assets and key not in self.local_assets
+            and key not in self.unavailable
             and not any(self._key(item) == key for item in self._requested())
         ):
             raise BatchConflictError("Representation was not requested.")
@@ -324,6 +395,97 @@ class BatchSession:
                     if spec.representation_id == representation_id:
                         return spec
         raise BatchConflictError("Representation was not requested.")
+
+    def register_ticket(
+        self, frame_id: str, representation_id: str, ticket_id: str,
+    ) -> BatchProgress:
+        if self.local_tickets is None:
+            raise LocalFileUnavailableError()
+        path, size, sample, embedded = self.local_tickets.consume(
+            ticket_id, frame_id, representation_id,
+        )
+        spec = self._spec(frame_id, representation_id)
+        if not embedded and path.name != spec.filename:
+            raise LocalFileUnavailableError()
+        root_id = "auto-" + ticket_id
+        self.verified_local_roots[root_id] = LocalFileRoot(
+            path.parent, max_bytes=self.max_upload_bytes,
+        )
+        try:
+            return self.register_local(
+                frame_id, representation_id, root_id, path.name, size, sample,
+                embedded_preview=embedded,
+            )
+        except Exception:
+            self.verified_local_roots.pop(root_id, None)
+            raise
+
+    def register_local(
+        self, frame_id: str, representation_id: str, root_id: str,
+        relative_path: str, byte_count: int, sample_sha256: str,
+        *, embedded_preview: bool = False,
+    ) -> BatchProgress:
+        spec = self._spec(frame_id, representation_id)
+        key = (frame_id, representation_id)
+        if spec.role == "rendered":
+            raise LocalFileUnavailableError()
+        if key in self.assets or key in self.unavailable or key in self.local_retries:
+            raise BatchConflictError("Representation cannot use local transport.")
+        root = self.verified_local_roots.get(root_id)
+        if root is None:
+            raise LocalFileUnavailableError()
+        extensions = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"}
+        if embedded_preview:
+            frame = next(item for item in self.manifest.frames if item.frame_id == frame_id)
+            full = frame.full_spec()
+            if (
+                spec.role != "preview" or frame.develop_id is not None
+                or Path(relative_path).name != full.filename
+                or full.byte_count != byte_count or full.sha256 is not None
+            ):
+                raise LocalFileUnavailableError()
+            extensions = {".arw"}
+        elif spec.role == "full":
+            extensions.update(RAW_EXTENSIONS)
+        if Path(relative_path).suffix.lower() not in extensions:
+            raise LocalFileUnavailableError()
+        reference = root.snapshot(relative_path)
+        if (
+            reference.identity.size != byte_count
+            or byte_count > self.max_upload_bytes
+            or (not embedded_preview and spec.byte_count is not None
+                and spec.byte_count != byte_count)
+            or root.sample_digest(reference) != sample_sha256
+        ):
+            raise LocalFileUnavailableError()
+        preview_size = 0
+        preview_receipt = None
+        if embedded_preview:
+            data = root.read_sony_preview(reference)
+            preview_size = len(data)
+            digest = hashlib.sha256(data).hexdigest()
+            if (
+                preview_size > self.max_upload_bytes
+                or (spec.byte_count is not None and spec.byte_count != preview_size)
+                or (spec.sha256 is not None and spec.sha256 != digest)
+            ):
+                raise LocalFileUnavailableError()
+            preview_receipt = LocalReceipt(preview_size, digest)
+        asset = LocalAsset(
+            root_id, root, reference, sample_sha256, embedded_preview, preview_size,
+        )
+        existing = self.local_assets.get(key)
+        if existing is not None:
+            if existing != asset:
+                raise BatchConflictError("Conflicting local representation retry.")
+        else:
+            if self.received_bytes + self.local_bytes + asset.size > self.limits.max_total_bytes:
+                raise PayloadTooLargeError(self.limits.max_total_bytes)
+            self.local_assets[key] = asset
+            self.local_bytes += asset.size
+            if preview_receipt is not None:
+                self.local_receipts[key] = preview_receipt
+        return self.progress()
 
     async def upload(
         self,
@@ -335,6 +497,10 @@ class BatchSession:
         key = (frame_id, representation_id)
         if key in self.unavailable:
             raise BatchConflictError("Representation was declared unavailable.")
+        # A client may lose the response to a successful local registration.
+        # Permit a matching HTTP replacement without counting the asset twice.
+        local = self.local_assets.get(key)
+        local_size = local.size if local is not None else 0
         existing = self.assets.get(key)
         self.check_storage(
             Path(self.directory.name),
@@ -351,7 +517,10 @@ class BatchSession:
                         if size > self.max_upload_bytes:
                             raise PayloadTooLargeError(self.max_upload_bytes)
                         if existing is None:
-                            if self.received_bytes + size > self.limits.max_total_bytes:
+                            if (
+                                self.received_bytes + self.local_bytes - local_size + size
+                                > self.limits.max_total_bytes
+                            ):
                                 raise PayloadTooLargeError(self.limits.max_total_bytes)
                             output.write(chunk)
                         digest.update(chunk)
@@ -362,10 +531,21 @@ class BatchSession:
                 raise BadRequestError("Representation size does not match manifest.")
             if spec.sha256 is not None and sha != spec.sha256:
                 raise BadRequestError("Representation digest does not match manifest.")
+            if key in self.local_receipts and self.local_receipts[key] != LocalReceipt(size, sha):
+                raise BatchConflictError("Replacement differs from previously read asset.")
             if existing is not None:
                 if existing.digest != sha or existing.size != size:
                     raise BatchConflictError("Conflicting representation retry.")
             else:
+                if local is not None:
+                    if (
+                        size != local_size
+                        or (not local.embedded_preview
+                            and sampled_sha256(path.read_bytes()) != local.sample_sha256)
+                    ):
+                        raise BatchConflictError("Replacement differs from registered asset.")
+                    del self.local_assets[key]
+                    self.local_bytes -= local_size
                 self.assets[key] = StoredAsset(path, size, sha)
                 self.received_bytes += size
             return self.progress()
@@ -384,8 +564,8 @@ class BatchSession:
     def mark_unavailable(self, frame_id: str, representation_id: str) -> BatchProgress:
         self._spec(frame_id, representation_id)
         key = (frame_id, representation_id)
-        if key in self.assets:
-            raise BatchConflictError("Representation has already been uploaded.")
+        if key in self.assets or key in self.local_assets:
+            raise BatchConflictError("Representation has already been supplied.")
         self.unavailable.add(key)
         return self.progress()
 
@@ -394,17 +574,45 @@ class BatchSession:
         if any(not self._ready(request) for request in self._requested()):
             return self.progress()
         for frame in current:
-            key = (frame.frame_id, frame.full_spec().representation_id)
+            rendering = frame.frame_id in self.rendered_pending
+            spec = frame.rendered_spec() if rendering else frame.full_spec()
+            assert spec is not None
+            key = (frame.frame_id, spec.representation_id)
             if key in self.unavailable:
                 result = pipeline.failed(frame, "representation_unavailable")
             else:
-                stored = self.assets[key]
+                request = AssetRequest(
+                    frame_id=key[0], representation_id=key[1], role=spec.role,
+                )
                 try:
-                    result = pipeline.process_frame(frame, stored.path.read_bytes())
+                    content = self._read(request)
+                    if content is None:
+                        result = pipeline.failed(frame, "representation_unavailable")
+                    else:
+                        result = (
+                            pipeline.process_frame(frame, content, spec=spec) if rendering
+                            else pipeline.process_frame(frame, content)
+                        )
+                except AssetRetryRequiredError:
+                    return self.progress()
                 except OSError:
                     result = pipeline.failed(frame, "representation_unavailable")
                 finally:
-                    stored.path.unlink(missing_ok=True)
+                    stored = self.assets.get(key)
+                    if stored is not None:
+                        stored.path.unlink(missing_ok=True)
+                self.local_assets.pop(key, None)
+            if (
+                not rendering and frame.rendered_spec() is not None
+                and result.status == "failed" and result.error_code in {
+                    "source_decode_failed", "representation_unavailable", "unprocessable_image",
+                    "unsupported_image_format", "platform_conversion_failed", "image_too_large",
+                    "asset_dimensions_mismatch", "asset_size_mismatch", "asset_digest_mismatch",
+                }
+            ):
+                self.rendered_pending.add(frame.frame_id)
+                return self.progress()
+            self.rendered_pending.discard(frame.frame_id)
             self.results.append(result)
         return self.progress()
 
@@ -414,7 +622,12 @@ class BatchSession:
         self._ensure_burst()
         if self.burst is None:
             return self.progress()
-        progress = self.burst.advance(self._read, self._ready, provider, pipeline)
+        if any(not self._ready(request) for request in self._requested()):
+            return self.progress()
+        try:
+            progress = self.burst.advance(self._read, self._ready, provider, pipeline)
+        except AssetRetryRequiredError:
+            return self.progress()
         if progress.completed:
             self.results.extend(progress.results)
             self.burst_totals = self._sum_metrics(self.burst_totals, progress.metrics)
@@ -423,10 +636,20 @@ class BatchSession:
             for key, stored in self.assets.items():
                 if key[0] in frame_ids:
                     stored.path.unlink(missing_ok=True)
+            for key in tuple(self.local_assets):
+                if key[0] in frame_ids:
+                    del self.local_assets[key]
             self.burst = None
         return self.progress()
 
     def close(self) -> None:
+        if self.local_tickets is not None:
+            self.local_tickets.close()
+            self.local_tickets = None
+        self.verified_local_roots.clear()
+        self.local_assets.clear()
+        self.local_receipts.clear()
+        self.local_retries.clear()
         self.review_images.clear()
         self.review_bytes = 0
         self.review_regions.break_sequence()

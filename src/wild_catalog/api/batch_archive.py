@@ -39,6 +39,10 @@ def archive_batch(
             {"frame_id": key[0], "representation_id": key[1],
              "sha256": asset.digest, "byte_count": asset.size}
             for key, asset in batch.assets.items()
+        ] + [
+            {"frame_id": key[0], "representation_id": key[1],
+             "sha256": asset.digest, "byte_count": asset.size}
+            for key, asset in batch.local_receipts.items() if key not in batch.assets
         ],
         "unavailable_assets": sorted(batch.unavailable),
         "crop_directory": f"{batch.batch_id}-crops",

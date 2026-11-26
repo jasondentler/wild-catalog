@@ -67,6 +67,10 @@ class AssetUnavailableError(Exception):
     """Declared input is missing or does not match its manifest."""
 
 
+class AssetRetryRequiredError(Exception):
+    """Transport needs a replacement asset before inference can continue."""
+
+
 class BurstWindow:
     """One bounded window of manifest-adjacent frames.
 
@@ -127,6 +131,7 @@ class BurstWindow:
         self._selected: set[str] = set()
         self._preview_failures: dict[str, str] = {}
         self._pending_full: str | None = None
+        self._pending_render = False
         self._results: list[BatchFrameResult] = []
         self._metrics = BurstMetrics()
 
@@ -150,7 +155,9 @@ class BurstWindow:
             )
         elif self._pending_full is not None:
             frame = self.frames[len(self._results)]
-            requested = (self._request(frame, frame.full_spec()),)
+            spec = frame.rendered_spec() if self._pending_render else frame.full_spec()
+            assert spec is not None
+            requested = (self._request(frame, spec),)
         return BurstWindowProgress(
             requested, tuple(self._results), len(self._results) == len(self.frames), self._metrics,
         )
@@ -248,6 +255,8 @@ class BurstWindow:
                     features[frame.frame_id] = descriptor
                 else:
                     self._preview_failures[frame.frame_id] = "small_preview"
+            except AssetRetryRequiredError:
+                raise
             except Exception as exc:
                 logger.info("Preview planning failed: %s", type(exc).__name__)
                 self._preview_failures[frame.frame_id] = "preview_unavailable"
@@ -335,7 +344,7 @@ class BurstWindow:
         suppressed_low_confidence: int = 0,
         suppressed_low_detail: int = 0,
     ) -> BatchFrameResult:
-        if self._review_regions is not None:
+        if self._review_regions is not None and not self._pending_render:
             groups = self._review_regions.advance(
                 frame, self._features.get(frame.frame_id),
                 representation.coordinate_space, verified.subjects,
@@ -531,7 +540,16 @@ class BurstWindow:
         provider: RepresentationProvider,
         pipeline: IdentifyPipeline,
     ) -> BatchFrameResult:
-        representation = self._load(frame, frame.full_spec(), read, provider)
+        spec = frame.rendered_spec() if self._pending_render else frame.full_spec()
+        assert spec is not None
+        try:
+            representation = self._load(frame, spec, read, provider)
+        except AssetRetryRequiredError:
+            raise
+        except Exception as exc:
+            if not self._pending_render and frame.rendered_spec() is not None:
+                raise AssetUnavailableError("source_decode_failed") from exc
+            raise
         try:
             self._count("detector_inputs")
             detections, low_confidence, low_detail = self._filter_detections(
@@ -546,7 +564,7 @@ class BurstWindow:
             if partial_geometry and not verified.subjects:
                 raise AssetUnavailableError("invalid_geometry")
             review_ids: dict[Detection, str] = {}
-            if frame.frame_id not in self._singletons:
+            if not self._pending_render and frame.frame_id not in self._singletons:
                 tracked = self._review_tracker.advance(verified)
                 if not tracked.requires_independent:
                     review_ids = {
@@ -645,6 +663,8 @@ class BurstWindow:
                                 self._preview_fallback_streak = 0
                                 continue
                             reason = outcome
+                        except AssetRetryRequiredError:
+                            raise
                         except Exception as exc:
                             logger.info("Preview escalation: %s", type(exc).__name__)
                             reason = "preview_analysis_failed"
@@ -653,16 +673,34 @@ class BurstWindow:
                 self._pending_full = reason
                 self._count("fallback_frames")
 
-            request = self._request(frame, frame.full_spec())
+            spec = frame.rendered_spec() if self._pending_render else frame.full_spec()
+            assert spec is not None
+            request = self._request(frame, spec)
             if not ready(request):
                 return self.progress()
             try:
                 result = self._full(frame, self._pending_full, read, provider, pipeline)
+            except AssetRetryRequiredError:
+                raise
             except Exception as exc:
                 self._review_tracker.break_sequence()
                 if self._review_regions is not None:
                     self._review_regions.break_sequence()
+                if (
+                    not self._pending_render and frame.rendered_spec() is not None
+                    and isinstance(exc, AssetUnavailableError)
+                    and str(exc) == "source_decode_failed"
+                ):
+                    self._pending_render = True
+                    self._pending_full = "lightroom_render"
+                    return self.progress()
                 result = self._failed(frame, exc, self._pending_full)
             self._results.append(result)
             self._pending_full = None
+            if self._pending_render:
+                self._break()
+                self._review_tracker.break_sequence()
+                if self._review_regions is not None:
+                    self._review_regions.break_sequence()
+            self._pending_render = False
         return self.progress()

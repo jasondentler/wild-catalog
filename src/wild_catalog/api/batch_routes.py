@@ -1,4 +1,4 @@
-"""Remote manifest/upload API; independent mode is the reference implementation."""
+"""Manifest API with HTTP upload and optional verified local transport."""
 
 import errno
 import json
@@ -18,9 +18,13 @@ from wild_catalog.api.batch_sessions import (
     BatchStore,
 )
 from wild_catalog.api.dependencies import get_identify_pipeline, get_settings
+from wild_catalog.api.local_files import LocalFileUnavailableError
+from wild_catalog.api.local_tickets import LocalTickets, available
+from wild_catalog.api.local_transport import authorized_roots, verify_root
 from wild_catalog.conversion.representations import RepresentationProvider
+from wild_catalog.core.errors import WildCatalogError
 from wild_catalog.core.settings import Settings
-from wild_catalog.identify_pipeline.batch_models import BatchManifest, BatchProgress
+from wild_catalog.identify_pipeline.batch_models import BatchManifest, BatchModel, BatchProgress
 from wild_catalog.identify_pipeline.batch_pipeline import IndependentBatchPipeline
 from wild_catalog.identify_pipeline.identify_pipeline import IdentifyPipeline
 
@@ -28,6 +32,52 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/v1/batches", tags=["batch identification"])
 BatchToken = Annotated[str, Header(alias="X-Batch-Token", max_length=128)]
+LocalToken = Annotated[str | None, Header(alias="X-Local-Transport-Token", max_length=256)]
+
+
+class LocalVerificationUnavailableError(WildCatalogError):
+    code = "local_verification_unavailable"
+    message = "Local verification unavailable; use HTTP upload."
+    status_code = 404
+
+
+class LocalProbe(BatchModel):
+    root_id: str = Field(
+        min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$",
+    )
+    challenge_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+
+
+class LocalRepresentation(BatchModel):
+    root_id: str = Field(
+        min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$",
+    )
+    relative_path: str = Field(min_length=1, max_length=4096, repr=False)
+    byte_count: int = Field(gt=0)
+    sample_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    embedded_preview: bool = False
+
+
+class TransportCapabilities(BatchModel):
+    http_upload: bool = True
+    local_file_transport: bool = False
+    automatic_local_transport: bool = False
+    local_embedded_previews: bool = False
+    lightroom_render_fallback: bool = True
+    local_verification_version: int | None = None
+    root_ids: tuple[str, ...] = ()
+
+
+class LocalRendezvous(BatchModel):
+    directory_id: str
+
+
+class LocalTicket(BatchModel):
+    ticket_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+
+
+class LocalProof(BatchModel):
+    sha256: str
 
 
 class BatchCreated(BatchProgress):
@@ -56,6 +106,74 @@ def wire_progress(batch: BatchSession, progress: BatchProgress) -> BatchProgress
     })
 
 
+@router.get("/capabilities", response_model=TransportCapabilities)
+def transport_capabilities(
+    settings: Config, response: Response, request: Request, local_token: LocalToken = None,
+) -> TransportCapabilities:
+    response.headers["Cache-Control"] = "no-store"
+    roots = authorized_roots(settings, local_token)
+    return TransportCapabilities(
+        local_file_transport=bool(roots),
+        automatic_local_transport=available(request.client.host if request.client else None),
+        local_embedded_previews=bool(roots),
+        local_verification_version=1 if roots else None,
+        root_ids=tuple(sorted(roots)),
+    )
+
+
+@router.post("/{batch_id}/local/rendezvous", response_model=LocalRendezvous)
+async def local_rendezvous(
+    batch_id: str, token: BatchToken, store: Store, request: Request, response: Response,
+) -> LocalRendezvous:
+    if not available(request.client.host if request.client else None):
+        raise LocalVerificationUnavailableError()
+    response.headers["Cache-Control"] = "no-store"
+    async with store.lease(batch_id, token) as batch:
+        try:
+            if batch.local_tickets is None:
+                batch.local_tickets = LocalTickets()
+            return LocalRendezvous(directory_id=batch.local_tickets.name)
+        except (LocalFileUnavailableError, OSError):
+            raise LocalVerificationUnavailableError() from None
+
+
+@router.post(
+    "/{batch_id}/frames/{frame_id}/representations/{representation_id}/local-ticket",
+    response_model=BatchProgress,
+)
+async def register_local_ticket(
+    batch_id: str, frame_id: str, representation_id: str, ticket: LocalTicket,
+    token: BatchToken, store: Store, request: Request,
+) -> BatchProgress:
+    if not available(request.client.host if request.client else None):
+        raise LocalVerificationUnavailableError()
+    async with store.lease(batch_id, token) as batch:
+        try:
+            progress = batch.register_ticket(frame_id, representation_id, ticket.ticket_id)
+        except (LocalFileUnavailableError, OSError):
+            raise LocalVerificationUnavailableError() from None
+        return wire_progress(batch, progress)
+
+
+@router.post("/{batch_id}/local/probe", response_model=LocalProof)
+async def probe_local_root(
+    batch_id: str, probe: LocalProbe, token: BatchToken, store: Store, settings: Config,
+    response: Response, local_token: LocalToken = None,
+) -> LocalProof:
+    response.headers["Cache-Control"] = "no-store"
+    async with store.lease(batch_id, token) as batch:
+        # Failed renegotiation revokes any earlier authorization for this root.
+        batch.verified_local_roots.pop(probe.root_id, None)
+        try:
+            root, digest = verify_root(
+                settings, local_token, probe.root_id, probe.challenge_id,
+            )
+        except LocalFileUnavailableError:
+            raise LocalVerificationUnavailableError() from None
+        batch.verified_local_roots[probe.root_id] = root
+        return LocalProof(sha256=digest)
+
+
 @router.post("", status_code=201, response_model=BatchCreated)
 async def create_batch(manifest: BatchManifest, store: Store, settings: Config) -> BatchCreated:
     batch = store.create(manifest, settings.max_upload_bytes)
@@ -82,6 +200,28 @@ async def upload_representation(
 ) -> BatchProgress:
     async with store.lease(batch_id, token) as batch:
         progress = await batch.upload(frame_id, representation_id, request.stream())
+        return wire_progress(batch, progress)
+
+
+@router.post(
+    "/{batch_id}/frames/{frame_id}/representations/{representation_id}/local",
+    response_model=BatchProgress,
+)
+async def register_local_representation(
+    batch_id: str, frame_id: str, representation_id: str, asset: LocalRepresentation,
+    token: BatchToken, store: Store, settings: Config, local_token: LocalToken = None,
+) -> BatchProgress:
+    async with store.lease(batch_id, token) as batch:
+        if asset.root_id not in authorized_roots(settings, local_token):
+            raise LocalVerificationUnavailableError()
+        try:
+            progress = batch.register_local(
+                frame_id, representation_id, asset.root_id, asset.relative_path,
+                asset.byte_count, asset.sample_sha256,
+                embedded_preview=asset.embedded_preview,
+            )
+        except LocalFileUnavailableError:
+            raise LocalVerificationUnavailableError() from None
         return wire_progress(batch, progress)
 
 

@@ -13,6 +13,7 @@ from wild_catalog.identify_pipeline.batch_models import (
     BatchFrameResult,
     BatchObject,
     FrameSpec,
+    RepresentationSpec,
     TaxonHypothesis,
 )
 from wild_catalog.identify_pipeline.identify_pipeline import IdentifyPipeline
@@ -32,8 +33,10 @@ class IndependentBatchPipeline:
         self._review_sink = review_sink
         self._evidence_sink = evidence_sink
 
-    def process_frame(self, frame: FrameSpec, content: bytes) -> BatchFrameResult:
-        spec = frame.full_spec()
+    def process_frame(
+        self, frame: FrameSpec, content: bytes, *, spec: RepresentationSpec | None = None,
+    ) -> BatchFrameResult:
+        spec = spec or frame.full_spec()
         if spec.byte_count is not None and spec.byte_count != len(content):
             return self.failed(frame, "asset_size_mismatch")
         if spec.sha256 is not None and hashlib.sha256(content).hexdigest() != spec.sha256:
@@ -49,8 +52,10 @@ class IndependentBatchPipeline:
         )
         representation = None
         objects = ()
+        decoding = True
         try:
             representation = self._provider.full_quality(asset)
+            decoding = False
             width, height = representation.dimensions
             if spec.width is not None and (width, height) != (spec.width, spec.height):
                 return self.failed(frame, "asset_dimensions_mismatch")
@@ -132,6 +137,7 @@ class IndependentBatchPipeline:
                 width=width,
                 height=height,
                 objects=results,
+                fallback_reason="lightroom_render" if spec.role == "rendered" else None,
             )
             if self._review_sink is not None:
                 self._review_sink(result, representation.image)
@@ -141,6 +147,8 @@ class IndependentBatchPipeline:
         except PreviewUnavailableError:
             return self.failed(frame, "representation_unavailable")
         except Exception as exc:
+            if decoding and spec.role == "full" and frame.rendered_spec() is not None:
+                return self.failed(frame, "source_decode_failed")
             # Do not leak paths, image metadata, or exception strings into results.
             # Partial failure remains explicit instead of becoming a false negative.
             logger.error("Independent batch frame failed: %s", type(exc).__name__)

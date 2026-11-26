@@ -2,6 +2,16 @@
 
 This is a proposed feature backlog, not a release commitment. **P0: Burst sequence intelligence — optimize for identification throughput as well as accuracy.** Keep Wild Catalog independent of Lightroom; Crush Catalog owns Lightroom-specific catalog operations.
 
+## Overriding product principle — simplicity
+
+Wild Catalog and Crush Catalog are for photographers, including people with
+little or no computer literacy. The ordinary workflow must not require
+terminal commands, technical configuration, tokens, JSON, storage paths, or
+knowledge of networking. Choose safe defaults, negotiate capabilities
+automatically, recover transparently, and present plain-language actionable
+errors only when intervention is necessary. Developer and administrative
+diagnostics must not burden the normal user workflow.
+
 ## Detailed specifications
 
 - [Feature requirements index](requirements/README.md) — one document per feature (WC-F001–WC-F064).
@@ -76,11 +86,11 @@ Approximately 99% of expected source photographs are camera RAW files, not JPEG 
 Wild Catalog and Crush Catalog **must continue to support independent machines**. A Lightroom workstation may send work to a more powerful inference server on the LAN or elsewhere. Neither burst processing nor any optimization may require shared storage, a common OS, or access to the Lightroom catalog. Preserve the current upload API as a supported fallback.
 
 - [ ] **WC-F003.R01** — Negotiate capabilities and input transport at session/job creation. Support remote uploads (including manifest-first selective previews/keyframes), and an optional verified local-file transport. Choose transport independently of the inference pipeline; the same burst logic and result contract apply to both.
-- [ ] **WC-F003.R02** — Enable automatic local optimization only when the server endpoint is trusted, co-location is established, and the server demonstrably has access to the client-authorized files. A loopback URL, hostname, IP address, or matching path string alone is insufficient (SSH tunnels, reverse proxies, containers, VMs and different mount namespaces can invalidate assumptions). Use a fresh random challenge in an explicitly shared, authorized directory plus a trusted local session/endpoint; verify that the backend reads the expected bytes and distinguish same-host proof from shared-storage access. If co-location cannot be established reliably, default to upload; optionally support an explicitly configured shared-storage transport separately.
+- [ ] **WC-F003.R02** — Automatically enable direct-file transport only when the client and server can verify a private, same-user, OS-local rendezvous and access to the requested source file. Support local disks, external drives, and mounted NAS shares without configuration. Loopback addresses alone do not establish trust. Use a one-use, batch-bound file ticket and verify the file identity and bounded samples. Different machines/users, unverified paths, and failures use HTTP uploads.
 - [ ] **WC-F003.R03** — For verified local access, pass stable frame IDs and authorized file references rather than uploading image bytes. Let Wild Catalog read existing previews or original images directly, use embedded RAW previews when suitable, and lazily decode full-resolution keyframes/crops only when needed. Do not force full RAW decoding merely to avoid a JPEG upload.
 - [ ] **WC-F003.R04** — Prefer suitable existing Lightroom-generated renditions/previews when available through supported client interfaces. For original-file processing, account for Lightroom edits (crop, rotation, masking, exposure, virtual copies) and coordinate transforms; never silently substitute the unedited original for an edited rendition if that changes the identification or bounding-box contract. Use the rendition path when required; include content/develop identity in caching.
-- [ ] **WC-F003.R05** — Local access is read-only and explicitly scoped: user-approved roots or job-scoped staging, authenticated local capability, canonical path containment, symlink/traversal and file-type checks, no unrestricted arbitrary path reads via HTTP, no server-side writes to originals or Lightroom databases. Do not expose local file paths or challenge secrets in remote requests/logs. Revalidate access and file identity as needed; expire session capabilities and clean up temporary probes/renditions.
-- [ ] **WC-F003.R06** — Fall back automatically per file/job to the supported upload workflow when local proof fails, files are offline/unreadable, mount mappings differ, edits require a rendition or local transport is disabled. No loss of functionality for remote clients; allow users to force uploads or turn off the local fast path.
+- [ ] **WC-F003.R05** — Local access is read-only and scoped to batch-authorized file tickets: validate file identity, type and path, prevent unauthorized reads via HTTP, and never write to originals or Lightroom databases. Do not expose source paths or ticket contents over HTTP. Expire session capabilities and remove temporary tickets.
+- [ ] **WC-F003.R06** — Automatically fall back to HTTP uploads for each file when local verification fails or the client and server run on different machines/users. No technical setup or user intervention is required. Retain force-upload controls internally for testing and diagnostics.
 - [ ] **WC-F003.A01** — Test native same-host, separate machines, containers with and without explicit mounts, loopback through a tunnel, offline originals, permission failures, edited/virtual copies and mixed local/remote availability. Benchmark identical workloads independently for local-file transport and remote upload, including avoided rendition generation, upload bytes, storage reads, decode time, inference and total latency. Verify result equivalence for equivalent pixel inputs and per-frame fallback correctness.
 
 ## Cross-cutting constraints (not features)
